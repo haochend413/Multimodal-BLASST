@@ -270,6 +270,52 @@ all prefill layers. Compare `prefill_drop_80` and `prefill_drop_80_random`
 in `.summary`. The random arm's `vqa_delta_vs_guided_pp` is its accuracy
 minus the guided accuracy in percentage points.
 
+#### Nine image benchmarks
+
+The image benchmark runner uses the task prompts and scoring in
+[lmms-eval v0.7.4](https://github.com/EvolvingLMMs-Lab/lmms-eval/tree/v0.7.4).
+Install these pinned dependencies in a CUDA-enabled Python 3.12 environment:
+
+```bash
+python -m pip install \
+  "lmms-eval @ git+https://github.com/EvolvingLMMs-Lab/lmms-eval.git@c144e905aede8153ba4e8cdf6930b66fd775e781" \
+  "transformers==4.57.6" "filelock==3.32.4"
+```
+
+From the project directory, run all nine benchmarks on one GPU:
+
+```bash
+python code/run_image_benchmarks.py \
+  --prefill-lambda 0.9 --decode-lambda 0.1 \
+  --drop-percent 85 --start-layer 8 --seed 7
+```
+
+To run a subset, pass benchmark names as positional arguments. For a smoke
+run, use `python code/run_image_benchmarks.py GQA AI2D --limit 8`.
+MME requires complete question pairs, so run it without a limit.
+The harness downloads datasets through Hugging Face. The MMBench, ScienceQA,
+and AI2D task definitions request a Hugging Face token.
+
+| Benchmark | Harness task and headline metric |
+| --- | --- |
+| MME | `mme`, sum of the perception and cognition scores |
+| MMMU | `mmmu_val`, validation accuracy, including multi-image prompts |
+| MMBench | `mmbench_en_dev_static`, English development accuracy with the local static scorer |
+| GQA | `gqa`, test-dev exact match |
+| POPE | `pope`, accuracy, with the remaining native metrics saved in the report |
+| ScienceQA | `scienceqa_img`, image test split exact match |
+| AI2D | `ai2d`, exact match after the task's answer filter |
+| VizWiz | `vizwiz_vqa_val`, standard short-answer validation score |
+| OCRBench | `ocrbench`, native OCRBench score |
+
+Each selected benchmark runs standard BLASST, frequency-guided V→V
+gating, and random V→V gating on the same zero-shot prompts. The two gates
+match the visual row quota and report their realized causal V→V pair counts.
+The terminal table shows each gated arm's native score as a percentage of
+that benchmark's standard BLASST score. The JSON in `$HOME/blasst-results`
+also contains raw metrics and the task configuration. A score ratio above
+100% indicates an improvement over the baseline for that benchmark.
+
 #### VizWiz-LF long-answer benchmark
 
 ```bash
