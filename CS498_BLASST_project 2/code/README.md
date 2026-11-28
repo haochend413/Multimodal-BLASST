@@ -320,13 +320,17 @@ the corresponding baseline score. The JSON in `$HOME/blasst-results`
 also contains raw metrics and the task configuration. A score ratio above
 100% indicates an improvement over the baseline for that benchmark.
 
-Two other comparisons are available:
+Other comparisons are available:
 
 ```bash
+python code/run_image_benchmarks.py MMBench --limit 100 --comparison row-matched
 python code/run_image_benchmarks.py MMBench --limit 100 --comparison full-vv
 python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst-tiles --tile-size 32
 ```
 
+- `row-matched` uses ordinary causal prefill. Random shuffles the visual
+  rows and drops the same number as guided in each prompt and layer.
+  The report gives the realized V→V QK pair counts for both arms.
 - `full-vv` gives each kept visual query access to every visual key,
   bidirectionally, from the configured start layer. The V→V scores bypass
   the score cutoff. The baseline uses the same full V→V attention without
@@ -346,7 +350,7 @@ python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst
   counts pure off-diagonal tiles, BLASST survivors, and added tile masks
   after QK scoring. With zero added tile masks it reports no comparison.
 
-Both comparisons use standard BLASST before the start layer and in decode.
+All comparisons use standard BLASST before the start layer and in decode.
 Each comparison has its own generated report path.
 
 #### VizWiz-LF long-answer benchmark

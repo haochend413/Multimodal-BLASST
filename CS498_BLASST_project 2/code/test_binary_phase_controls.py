@@ -28,8 +28,8 @@ def test_random_prefill_preserves_exact_row_and_pair_budgets():
     assert any(set(rows) != set(guided[layer]) for layer, rows in random.items())
 
 
-@pytest.mark.parametrize("comparison", ["pair-matched", "full-vv"])
-def test_image_benchmark_random_matches_pair_budget_per_prompt_and_layer(monkeypatch, comparison):
+@pytest.mark.parametrize("comparison", ["pair-matched", "row-matched", "full-vv"])
+def test_image_benchmark_random_matches_requested_budget_per_prompt_and_layer(monkeypatch, comparison):
     ba = study.ba
     monkeypatch.setitem(ba.STATE, "tv_guided_vv", None)
     monkeypatch.setitem(ba.STATE, "ln_lam", math.log(.9))
@@ -49,6 +49,11 @@ def test_image_benchmark_random_matches_pair_budget_per_prompt_and_layer(monkeyp
             run.before_forward(model, (), {"input_ids": ids})
             for layer in range(config.text_config.num_hidden_layers):
                 ba.blasst_attention_forward(Namespace(layer_idx=layer), *qkv, None)
+                if arm == "random" and comparison == "row-matched" and layer >= args.start_layer:
+                    positions = run.policy.visual.nonzero().flatten().tolist()
+                    Random(f"{run.policy.drop_seed}:{layer}").shuffle(positions)
+                    count = len(positions) * 85 // 100
+                    assert run.policy.layers[-1]["dropped_token_positions"] == sorted(positions[:count])
             traces.append(run.policy.layers)
         run.finish_prompt()
         return run.counts, traces
@@ -61,11 +66,13 @@ def test_image_benchmark_random_matches_pair_budget_per_prompt_and_layer(monkeyp
     assert random_counts["gated_masks_changed"] > 0
     assert random_counts["dropped_rows_reassigned"] > 0
     assert random_counts["dropped_rows"] == guided_counts["dropped_rows"]
-    assert random_counts["vv_pairs_bypassed"] == guided_counts["vv_pairs_bypassed"]
+    if comparison != "row-matched":
+        assert random_counts["vv_pairs_bypassed"] == guided_counts["vv_pairs_bypassed"]
     for guided_layers, random_layers in zip(guided, random):
         for guided_row, random_row in zip(guided_layers, random_layers):
             assert guided_row["visual_query_tokens_selected"] == random_row["visual_query_tokens_selected"]
-            assert guided_row["vv_pairs_bypassed"] == random_row["vv_pairs_bypassed"]
+            if comparison != "row-matched":
+                assert guided_row["vv_pairs_bypassed"] == random_row["vv_pairs_bypassed"]
             if guided_row["layer"] < args.start_layer:
                 assert random_row["dropped_token_positions"] == []
             elif comparison == "full-vv":

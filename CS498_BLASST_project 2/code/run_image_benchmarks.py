@@ -71,7 +71,8 @@ class PrefillRun:
             if self.arm == "random" and self.comparison != "post-blasst-tiles":
                 guided_rows, guided_pairs = self.guided_layers[row["layer"]]
                 dropped = row["dropped_token_positions"]
-                if len(dropped) != len(guided_rows) or row["vv_pairs_bypassed"] != guided_pairs:
+                if (len(dropped) != len(guided_rows)
+                        or (self.comparison != "row-matched" and row["vv_pairs_bypassed"] != guided_pairs)):
                     raise RuntimeError(f"Unmatched random budget at visual prompt {self.counts['visual_prompts']}, "
                                        f"layer {row['layer']}")
                 if guided_rows:
@@ -190,7 +191,7 @@ def main():
     parser.add_argument("--prefill-lambda", type=float, default=.9)
     parser.add_argument("--decode-lambda", type=float, default=.1)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--comparison", choices=("pair-matched", "full-vv", "post-blasst-tiles"),
+    parser.add_argument("--comparison", choices=("pair-matched", "row-matched", "full-vv", "post-blasst-tiles"),
                         default="pair-matched", help="guided versus random V→V comparison")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
                         help="square prefill tile size for post-blasst-tiles (default: 32)")
@@ -243,6 +244,7 @@ def main():
         settings["tile_size"] = args.tile_size
     settings["random_control"] = {
         "pair-matched": "matched_rows_and_causal_vv_pairs",
+        "row-matched": "matched_rows_only",
         "full-vv": "matched_rows_with_full_vv",
         "post-blasst-tiles": "matched_post_blasst_vv_tiles",
     }[args.comparison]
@@ -286,10 +288,15 @@ def main():
             print(f"Guided and random each masked {counts['post_blasst_vv_tiles_dropped']:,} of "
                   f"{counts['post_blasst_vv_candidates']:,} eligible surviving V→V tiles after scoring.")
         else:
-            kind = "full" if args.comparison == "full-vv" else "causal"
-            print(f"Random matched {counts['dropped_rows']:,} dropped rows and "
-                  f"{counts['vv_pairs_bypassed']:,} {kind} V→V pairs. "
-                  f"Reassigned {counts['dropped_rows_reassigned']:,} drops across "
+            if args.comparison == "row-matched":
+                guided_pairs = results["guided"]["counts"]["vv_pairs_bypassed"]
+                print(f"Random matched {counts['dropped_rows']:,} dropped rows. Causal V→V pairs bypassed: "
+                      f"guided {guided_pairs:,}, random {counts['vv_pairs_bypassed']:,}.")
+            else:
+                kind = "full" if args.comparison == "full-vv" else "causal"
+                print(f"Random matched {counts['dropped_rows']:,} dropped rows and "
+                      f"{counts['vv_pairs_bypassed']:,} {kind} V→V pairs.")
+            print(f"Reassigned {counts['dropped_rows_reassigned']:,} drops across "
                   f"{counts['gated_masks_changed']:,}/{counts['gated_masks']:,} nonempty masks.")
     print("Benchmark | Random (% of baseline) | Guided (% of baseline) | Winner")
     for name, row in result["benchmarks"].items():
