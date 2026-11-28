@@ -18,13 +18,15 @@ class TVGuidedVV:
 
     def __init__(self, visual, tile_size, threshold, *, replay=None, top_percent=None, token_percent=None,
                  token_gate=None, token_drop_percent=None, random_drop=False, drop_seed="", drop_highest=False,
-                 start_layer=1):
+                 start_layer=1, full_vv=False, tile_pruning=None):
         self.visual = visual.cpu().bool()
         self.tile_size = tile_size
         self.threshold = threshold
         self.top_percent = top_percent
         self.token_percent = token_percent
         self.first_gated_layer = start_layer
+        self.full_vv = full_vv
+        self.tile_pruning = tile_pruning
         self.token_gate = token_gate
         self.token_drop_percent = token_drop_percent
         self.random_drop = random_drop
@@ -97,6 +99,9 @@ class TVLayer:
         self.layer = layer
         self.previous = previous
         self.can_gate_tokens = previous is not None and layer >= policy.first_gated_layer
+        self.full_vv = policy.full_vv and layer >= policy.first_gated_layer
+        if policy.tile_pruning is not None and self.can_gate_tokens:
+            policy.tile_pruning.start_layer(layer, previous, policy.tile_size)
         self.kept = torch.zeros(len(policy.text_rows), dtype=torch.long, device=device)
         self.eligible = torch.zeros_like(self.kept)
         self.bypassed = {}
@@ -193,11 +198,14 @@ class TVLayer:
         if self.token_drops is not None:
             policy = self.policy
             visual_tokens = int(policy.visual.sum())
+            dropped_tokens = int(self.token_drops.sum())
+            vv_pairs = visual_tokens ** 2 if self.full_vv else visual_tokens * (visual_tokens + 1) // 2
+            bypassed = (visual_tokens * dropped_tokens if self.full_vv
+                        else int(policy.visual_prefix[self.token_drops].sum()))
             record = dict(layer=self.layer, vote_layer=self.previous["layer"] if self.previous else None,
                           visual_query_tokens=visual_tokens,
-                          visual_query_tokens_selected=visual_tokens - int(self.token_drops.sum()),
-                          vv_pairs=visual_tokens * (visual_tokens + 1) // 2,
-                          vv_pairs_bypassed=int(policy.visual_prefix[self.token_drops].sum()),
+                          visual_query_tokens_selected=visual_tokens - dropped_tokens,
+                          vv_pairs=vv_pairs, vv_pairs_bypassed=bypassed,
                           pure_vv_tiles=0, vv_tiles_bypassed=0, votes=[],
                           dropped_token_positions=self.token_drops.nonzero().flatten().tolist())
             if policy.token_gate is not None:

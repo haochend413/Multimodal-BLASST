@@ -304,6 +304,10 @@ def blasst_attention_forward(
         if vv_prefix is not None:
             raise ValueError("T→V-guided V→V uses causal attention")
         tv_layer = policy.start_layer(layer_idx, query.device)
+    full_visual = policy.visual.to(query.device) if tv_layer is not None and tv_layer.full_vv else None
+    full_visual_keys = (F.pad(full_visual, (0, -Skv % tile_size)).view(-1, tile_size)
+                        if full_visual is not None else None)
+    tile_pruning = policy.tile_pruning if tv_layer is not None and tv_layer.can_gate_tokens else None
     if vv_prefix is not None:
         if B != 1 or Sq != Skv or vv_prefix.shape != (Skv,):
             raise ValueError("V→V prefix attention requires one unpadded, uncached prompt")
@@ -325,6 +329,8 @@ def blasst_attention_forward(
         if vv_prefix is not None:
             full_vv = pure_visual_tiles[r0 // tile_size] & pure_visual_tiles
             allowed = allowed | full_vv.repeat_interleave(tile_size)[:Skv]
+        if full_visual is not None:
+            allowed = allowed | (full_visual[r0:r1, None] & full_visual[None, :])
         query_tile = r0 // tile_size
         mask = mask_chunk(attention_mask, r0, r1, Sq, Skv)
         token_drops = tv_layer.token_drops[r0:r1] if tv_layer is not None and tv_layer.token_drops is not None else None
@@ -366,7 +372,7 @@ def blasst_attention_forward(
         fully_bypassed = bypass
         if token_bypass and bool(token_drops.all()):
             fully_bypassed = (list(range(query_tile + 1)) if skip_whole_query
-                              else [tile for tile in policy.pure_visual if tile <= query_tile])
+                              else [tile for tile in policy.pure_visual if full_visual is not None or tile <= query_tile])
             skip[..., fully_bypassed] = True
         if tv_layer is not None:
             if token_drops is None:
@@ -380,13 +386,23 @@ def blasst_attention_forward(
                     and query_tile not in tv_layer.dropped):
                 # An accepted visual query keeps all causally visible pure V→V tiles.
                 skip[..., [index for index in policy.pure_visual if index <= query_tile]] = False
+        if tile_pruning is not None:
+            skip = tile_pruning.apply(query_tile, skip, s_t)
         if STATE["record"] and phase == "decode":
             STATE["decode_records"].setdefault(layer_idx, []).append(
                 margin.detach().float().cpu().unsqueeze(2))
         observer = STATE["observer"]
+        skip_entries = skip[:, :, None, :, None]
+        reported_skip = skip
+        if full_visual is not None:
+            vv_entries = full_visual[r0:r1, None, None] & full_visual_keys[None, :, :]
+            skip_entries = skip_entries & ~vv_entries
+            if observer is not None or STATE["collect_stats"]:
+                survivors = (s_t.isfinite() & vv_entries).any(-1).any(-2)
+                reported_skip = skip & ~survivors
         if observer is not None:
             observer(layer=layer_idx, phase=phase, q_start=r0 + offset,
-                     scores=s_t.flatten(-2)[..., :Skv], margin=margin, skip=skip,
+                     scores=s_t.flatten(-2)[..., :Skv], margin=margin, skip=reported_skip,
                      ln_lambda=ln_lam, key_length=Skv)
 
         # bookkeeping (causal tiles only; fully-masked tiles are not "skipped", they do not exist)
@@ -396,8 +412,10 @@ def blasst_attention_forward(
             if vv_prefix is not None:
                 # The historical stats field includes the newly reachable tiles.
                 causal = causal | full_vv
+            if full_visual is not None and full_visual[r0:r1].any():
+                causal = causal | full_visual_keys.any(-1)
             if STATE["collect_stats"]:
-                sk = (skip & causal[None, None, :]).sum(dim=(0, 2)).cpu()   # [H]
+                sk = (reported_skip & causal[None, None, :]).sum(dim=(0, 2)).cpu()   # [H]
                 stats["skipped"] += sk
                 stats["causal"] += int(causal.sum()) * B
                 phase_stats = STATE["phase_stats"].setdefault(
@@ -409,7 +427,7 @@ def blasst_attention_forward(
             if rec is not None:
                 rec.append(margin.detach().float().cpu())
 
-        s_t = s_t.masked_fill(skip[:, :, None, :, None], NEG_INF)
+        s_t = s_t.masked_fill(skip_entries, NEG_INF)
         scores = s_t.flatten(-2)[..., :Skv]
         if skip_whole_query:
             out[:, :, r0:r1] = 0

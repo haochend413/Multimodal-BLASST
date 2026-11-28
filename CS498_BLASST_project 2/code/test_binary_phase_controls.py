@@ -5,10 +5,12 @@ import math
 from random import Random
 import sys
 
+import pytest
 import torch
 
 import attention_study as study
 from binary_phase_controls import DecodeBudgets, random_prefill_gate
+from post_blasst_tiles import PostBLASSTTiles
 from run_image_benchmarks import PrefillRun
 
 
@@ -26,12 +28,13 @@ def test_random_prefill_preserves_exact_row_and_pair_budgets():
     assert any(set(rows) != set(guided[layer]) for layer, rows in random.items())
 
 
-def test_image_benchmark_random_replays_a_pair_matched_mask_per_prompt_and_layer(monkeypatch):
+@pytest.mark.parametrize("comparison", ["pair-matched", "full-vv"])
+def test_image_benchmark_random_matches_pair_budget_per_prompt_and_layer(monkeypatch, comparison):
     ba = study.ba
     monkeypatch.setitem(ba.STATE, "tv_guided_vv", None)
     monkeypatch.setitem(ba.STATE, "ln_lam", math.log(.9))
     monkeypatch.setitem(ba.STATE, "collect_stats", False)
-    args = Namespace(start_layer=2, drop_percent=85, seed=7)
+    args = Namespace(start_layer=2, drop_percent=85, seed=7, comparison=comparison)
     config = Namespace(image_token_id=99, video_token_id=100, text_config=Namespace(num_hidden_layers=4))
     model = Namespace(config=config)
     prompts = [torch.tensor([[1, *([99] * size), 2]]) for size in (14, 22)]
@@ -65,6 +68,68 @@ def test_image_benchmark_random_replays_a_pair_matched_mask_per_prompt_and_layer
             assert guided_row["vv_pairs_bypassed"] == random_row["vv_pairs_bypassed"]
             if guided_row["layer"] < args.start_layer:
                 assert random_row["dropped_token_positions"] == []
+            elif comparison == "full-vv":
+                visual_rows = random_row["visual_query_tokens"]
+                assert random_row["vv_pairs"] == visual_rows ** 2
+                assert random_row["vv_pairs_bypassed"] == visual_rows * len(random_row["dropped_token_positions"])
+
+
+def test_image_benchmark_post_blasst_uses_shared_survivors_and_matches_whole_tiles(monkeypatch):
+    ba = study.ba
+    monkeypatch.setattr(ba, "TILE", 2)
+    monkeypatch.setitem(ba.STATE, "tv_guided_vv", None)
+    monkeypatch.setitem(ba.STATE, "ln_lam", 0.)
+    monkeypatch.setitem(ba.STATE, "collect_stats", False)
+    args = Namespace(comparison="post-blasst-tiles", start_layer=1, drop_percent=50, seed=7)
+    model = Namespace(config=Namespace(image_token_id=99, video_token_id=100,
+                                       text_config=Namespace(num_hidden_layers=3)))
+    ids = torch.tensor([[1, 2, *([99] * 8), 3, 4]])
+    q = torch.ones(1, 2, 12, 12)
+    k = torch.zeros_like(q)
+    values = torch.eye(12).expand_as(q)
+    ref = {}
+    totals = {}
+    for arm in ("baseline", "guided", "random"):
+        run = PrefillRun(args, arm, ref)
+        run.before_forward(model, (), {"input_ids": ids})
+        for layer in range(3):
+            # The live cutoff would remove every later tile with this K. Replay
+            # keeps baseline's candidate universe in the pure visual query blocks.
+            key = k if arm == "baseline" or not layer else k.clone()
+            if key is not k:
+                key[..., :2, :] = 2
+            output, _ = ba.blasst_attention_forward(Namespace(layer_idx=layer), q, key, values, None, scaling=1.)
+            if layer and arm != "baseline":
+                weights = output[0].transpose(0, 1)
+                inspected = [(query, key_tile) for query in range(2, 5) for key_tile in range(1, query)]
+                for head in weights:
+                    assert sum(not head[2 * query:2 * query + 2, 2 * key_tile:2 * key_tile + 2].any()
+                               for query, key_tile in inspected) == 3
+                torch.testing.assert_close(weights.sum(-1), torch.ones(2, 12))
+        run.finish_prompt()
+        totals[arm] = run.counts
+    assert not ref
+    assert [counts["post_blasst_vv_candidates"] for counts in totals.values()] == [24, 24, 24]
+    assert [counts["post_blasst_vv_tiles_dropped"] for counts in totals.values()] == [0, 12, 12]
+    assert all(counts["vv_pairs_bypassed"] == 0 for counts in totals.values())
+
+
+def test_post_blasst_tiles_protects_a_key_if_blasst_skips_the_diagonal():
+    visual = torch.tensor([False, False, *([True] * 8)])
+    scores = torch.zeros(1, 1, 2, 5, 2)
+    baseline_skip = torch.tensor([[[False, False, False, False, True]]])
+    baseline = PostBLASSTTiles(visual, 2, "baseline", 85, "test")
+    baseline.start_layer(1, None, 2)
+    assert torch.equal(baseline.apply(4, baseline_skip, scores), baseline_skip)
+    assert baseline.counts["post_blasst_vv_candidates"] == 2
+
+    random = PostBLASSTTiles(visual, 2, "random", 85, "test", baseline.reference)
+    random.start_layer(1, None, 2)
+    live_skip = torch.ones_like(baseline_skip)
+    masked = random.apply(4, live_skip, scores)[0, 0]
+    assert masked[0]  # Text uses the live cutoff.
+    assert not masked[1]  # The shared visual anchor survives.
+    assert masked[2:4].sum() == 1 and masked[4]
 
 
 def test_random_decode_preserves_tiles_pairs_and_fallback_and_reports_extra_steps():
