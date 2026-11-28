@@ -1,6 +1,7 @@
 from argparse import Namespace
 from itertools import combinations
 import json
+import math
 from random import Random
 import sys
 
@@ -8,6 +9,7 @@ import torch
 
 import attention_study as study
 from binary_phase_controls import DecodeBudgets, random_prefill_gate
+from run_image_benchmarks import PrefillRun
 
 
 def test_random_prefill_preserves_exact_row_and_pair_budgets():
@@ -22,6 +24,47 @@ def test_random_prefill_preserves_exact_row_and_pair_budgets():
         assert len(set(dropped)) == len(guided[layer])
         assert sum(map(ranks.get, dropped)) == sum(map(ranks.get, guided[layer]))
     assert any(set(rows) != set(guided[layer]) for layer, rows in random.items())
+
+
+def test_image_benchmark_random_replays_a_pair_matched_mask_per_prompt_and_layer(monkeypatch):
+    ba = study.ba
+    monkeypatch.setitem(ba.STATE, "tv_guided_vv", None)
+    monkeypatch.setitem(ba.STATE, "ln_lam", math.log(.9))
+    monkeypatch.setitem(ba.STATE, "collect_stats", False)
+    args = Namespace(start_layer=2, drop_percent=85, seed=7)
+    config = Namespace(image_token_id=99, video_token_id=100, text_config=Namespace(num_hidden_layers=4))
+    model = Namespace(config=config)
+    prompts = [torch.tensor([[1, *([99] * size), 2]]) for size in (14, 22)]
+    generator = torch.Generator().manual_seed(123)
+    tensors = [tuple(torch.randn(1, 2, ids.shape[-1], 4, generator=generator) for _ in range(3))
+               for ids in prompts]
+
+    def run_arm(arm, masks):
+        run = PrefillRun(args, arm, masks)
+        traces = []
+        for ids, qkv in zip(prompts, tensors):
+            run.before_forward(model, (), {"input_ids": ids})
+            for layer in range(config.text_config.num_hidden_layers):
+                ba.blasst_attention_forward(Namespace(layer_idx=layer), *qkv, None)
+            traces.append(run.policy.layers)
+        run.finish_prompt()
+        return run.counts, traces
+
+    guided_masks = {}
+    guided_counts, guided = run_arm("guided", guided_masks)
+    random_counts, random = run_arm("random", guided_masks)
+    assert not guided_masks
+    assert random_counts["gated_masks"] == 4
+    assert random_counts["gated_masks_changed"] > 0
+    assert random_counts["dropped_rows_reassigned"] > 0
+    assert random_counts["dropped_rows"] == guided_counts["dropped_rows"]
+    assert random_counts["vv_pairs_bypassed"] == guided_counts["vv_pairs_bypassed"]
+    for guided_layers, random_layers in zip(guided, random):
+        for guided_row, random_row in zip(guided_layers, random_layers):
+            assert guided_row["visual_query_tokens_selected"] == random_row["visual_query_tokens_selected"]
+            assert guided_row["vv_pairs_bypassed"] == random_row["vv_pairs_bypassed"]
+            if guided_row["layer"] < args.start_layer:
+                assert random_row["dropped_token_positions"] == []
 
 
 def test_random_decode_preserves_tiles_pairs_and_fallback_and_reports_extra_steps():

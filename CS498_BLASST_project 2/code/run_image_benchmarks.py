@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 from collections import Counter
 from hashlib import sha256
 from importlib.metadata import version
 import json
 from numbers import Real
 from pathlib import Path
+from random import Random
 from types import SimpleNamespace
 
 import torch
 
 import blasst_attn as ba
 from attention_study import visual_token_mask
+from binary_phase_controls import random_prefill_gate
 from tile_calibration import write_json
 from tv_guided_vv import TVGuidedVV
 
@@ -33,13 +36,16 @@ BENCHMARKS = {
 
 
 class PrefillRun:
-    def __init__(self, args, arm):
+    def __init__(self, args, arm, guided_masks):
         self.args = args
         self.arm = arm
+        self.guided_masks = guided_masks
         self.policy = None
         self.prompt_ids = sha256()
         self.counts = Counter(visual_prompts=0, text_only_prompts=0, vv_pairs=0, vv_pairs_bypassed=0,
                               gateable_rows=0, dropped_rows=0)
+        if arm == "random":
+            self.counts.update(dropped_rows_reassigned=0, gated_masks=0, gated_masks_changed=0)
 
     def finish_prompt(self):
         if self.policy is None:
@@ -52,6 +58,22 @@ class PrefillRun:
             self.counts["vv_pairs_bypassed"] += row["vv_pairs_bypassed"]
             self.counts["gateable_rows"] += row["visual_query_tokens_gateable"]
             self.counts["dropped_rows"] += row["visual_query_tokens"] - row["visual_query_tokens_selected"]
+            if self.arm == "random":
+                guided_rows, guided_pairs = self.guided_layers[row["layer"]]
+                dropped = row["dropped_token_positions"]
+                if len(dropped) != len(guided_rows) or row["vv_pairs_bypassed"] != guided_pairs:
+                    raise RuntimeError(f"Unmatched random budget at visual prompt {self.counts['visual_prompts']}, "
+                                       f"layer {row['layer']}")
+                if guided_rows:
+                    reassigned = len(set(dropped).difference(guided_rows))
+                    self.counts["dropped_rows_reassigned"] += reassigned
+                    self.counts["gated_masks"] += 1
+                    self.counts["gated_masks_changed"] += reassigned > 0
+        if self.arm == "guided":
+            self.guided_masks[self.counts["visual_prompts"]] = self.prompt_key, {
+                row["layer"]: (array("I", row["dropped_token_positions"]), row["vv_pairs_bypassed"])
+                for row in rows
+            }
         self.policy = None
         ba.STATE["tv_guided_vv"] = None
 
@@ -72,17 +94,29 @@ class PrefillRun:
             self.counts["text_only_prompts"] += 1
             return
         self.counts["visual_prompts"] += 1
-        drop_seed = f"{self.args.seed}:{self.counts['visual_prompts']}:{prompt_key}"
+        prompt_number = self.counts["visual_prompts"]
+        self.prompt_key = prompt_key
+        drop_seed = f"{self.args.seed}:{prompt_number}:{prompt_key}"
+        replay = None
+        if self.arm == "random":
+            guided_key, self.guided_layers = self.guided_masks.pop(prompt_number, (None, None))
+            if guided_key != prompt_key:
+                raise RuntimeError(f"Random arm did not receive the same visual prompt {prompt_number} as guided")
+            replay = random_prefill_gate(
+                visual.nonzero().flatten().tolist(),
+                {layer: dropped for layer, (dropped, _) in self.guided_layers.items()},
+                Random(f"{drop_seed}:matched-vv"),
+            )
         self.policy = TVGuidedVV(
             visual, ba.TILE, None, token_gate="vv", start_layer=self.args.start_layer,
             token_drop_percent=0 if self.arm == "baseline" else self.args.drop_percent,
-            random_drop=self.arm != "guided", drop_seed=drop_seed,
+            random_drop=self.arm != "guided", drop_seed=drop_seed, replay=replay,
         )
         ba.STATE["tv_guided_vv"] = self.policy
 
 
-def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_manager):
-    run = PrefillRun(args, arm)
+def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_manager, guided_masks):
+    run = PrefillRun(args, arm, guided_masks)
     ba.set_threshold(args.prefill_lambda)
     ba.set_decode_threshold(args.decode_lambda)
     old_policy = ba.STATE["tv_guided_vv"]
@@ -104,6 +138,8 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
         ba.STATE["collect_stats"] = old_stats
     if not run.counts["visual_prompts"]:
         raise RuntimeError(f"{task}: no image prompts reached BLASST")
+    if arm == "random" and guided_masks:
+        raise RuntimeError(f"{task}: random arm did not replay every guided visual prompt")
     metrics = {key: float(value)
                for key, value in report["results"][task].items()
                if "," in key and "_stderr" not in key and isinstance(value, Real)}
@@ -162,6 +198,7 @@ def main():
         raise RuntimeError("Transformers did not activate BLASST for the language model")
 
     settings = {key: value for key, value in vars(args).items() if key not in ("output", "benchmarks")}
+    settings["random_control"] = "matched_rows_and_causal_vv_pairs"
     result = dict(settings=settings, lmms_eval_version=version("lmms_eval"),
                   transformers_version=version("transformers"), requested_benchmarks=benchmarks, benchmarks={})
     fingerprint = sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()[:12]
@@ -171,10 +208,11 @@ def main():
         task, *primary_metrics = BENCHMARKS[name]
         manager = TaskManager(model_name="qwen2_5_vl")
         results = {}
+        guided_masks = {}
         for arm in ("baseline", "guided", "random"):
             print(f"Evaluating {name} / {arm}", flush=True)
             side_output = output.parent / f"{output.stem}-details" / name / arm
-            results[arm] = evaluate_arm(model, args, arm, task, side_output, simple_evaluate, manager)
+            results[arm] = evaluate_arm(model, args, arm, task, side_output, simple_evaluate, manager, guided_masks)
             results[arm]["score"] = sum(results[arm]["metrics"][key] for key in primary_metrics)
         if len({arm["prompt_sha256"] for arm in results.values()}) != 1:
             raise RuntimeError(f"{name}: the three arms did not evaluate identical tokenized prompts")
@@ -186,6 +224,11 @@ def main():
         result["benchmarks"][name] = dict(task=task, primary_metrics=primary_metrics, arms=results, winner=winner)
         write_json(output, result)
         print(f"{name} · " + " · ".join(f"{arm} {values['score']:.4g}" for arm, values in results.items()))
+        counts = results["random"]["counts"]
+        print(f"Random matched {counts['dropped_rows']:,} dropped rows and "
+              f"{counts['vv_pairs_bypassed']:,} causal V→V pairs. "
+              f"Reassigned {counts['dropped_rows_reassigned']:,} drops across "
+              f"{counts['gated_masks_changed']:,}/{counts['gated_masks']:,} nonempty masks.")
     print("Benchmark | Random (% of baseline) | Guided (% of baseline) | Winner")
     for name, row in result["benchmarks"].items():
         ratios = [row["arms"][arm]["percent_of_baseline"] for arm in ("random", "guided")]

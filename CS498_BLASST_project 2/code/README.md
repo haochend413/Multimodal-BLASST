@@ -309,8 +309,12 @@ and AI2D task definitions request a Hugging Face token.
 | OCRBench | `ocrbench`, native OCRBench score |
 
 Each selected benchmark runs standard BLASST, frequency-guided V→V
-gating, and random V→V gating on the same zero-shot prompts. The two gates
-match the visual row quota and report their realized causal V→V pair counts.
+gating, and random V→V gating on the same zero-shot prompts. For each prompt
+and layer, the random control samples the same number of dropped rows as
+guided and adjusts its picks to match the exact causal V→V QK pair count.
+The report counts reassigned rows and how many nonempty random masks differ
+from guided. The control type is included in the generated output name's
+fingerprint.
 The terminal table shows each gated arm's native score as a percentage of
 that benchmark's standard BLASST score. The JSON in `$HOME/blasst-results`
 also contains raw metrics and the task configuration. A score ratio above
