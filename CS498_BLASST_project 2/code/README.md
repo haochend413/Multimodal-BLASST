@@ -324,7 +324,7 @@ Two other comparisons are available:
 
 ```bash
 python code/run_image_benchmarks.py MMBench --limit 100 --comparison full-vv
-python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst-tiles
+python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst-tiles --tile-size 32
 ```
 
 - `full-vv` gives each kept visual query access to every visual key,
@@ -333,7 +333,9 @@ python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst
   a row gate. Guided and random drop the same number of rows, and each
   dropped row bypasses the same number of visual pairs. Direct attention
   involving text remains causal.
-- `post-blasst-tiles` drops whole 128×128 pure V→V tiles after scoring.
+- `post-blasst-tiles` drops whole pure V→V tiles after scoring. Image
+  prefills use 32×32 tiles by default in all three arms. Use `--tile-size`
+  to try a different square geometry. Decode uses 1×128 tiles.
   The baseline records its live BLASST mask. Guided and random replay that
   first-stage mask for pure V→V in the blocks and heads with eligible survivors, then
   mask the same number of eligible tiles per prompt, layer, and head.
@@ -341,7 +343,8 @@ python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst
   tile protected when needed. Guided ranks tiles by the mean previous-layer
   T→V relevance of their query rows, and random shuffles the candidates.
   The drop percentage applies to the eligible survivors. The report
-  counts the added tile masks after QK scoring.
+  counts pure off-diagonal tiles, BLASST survivors, and added tile masks
+  after QK scoring. With zero added tile masks it reports no comparison.
 
 Both comparisons use standard BLASST before the start layer and in decode.
 Each comparison has its own generated report path.

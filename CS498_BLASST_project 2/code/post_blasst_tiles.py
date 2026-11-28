@@ -16,6 +16,8 @@ class PostBLASSTTiles:
         self.seed = seed
         self.reference = {} if reference is None else reference
         self.counts = Counter(post_blasst_vv_candidates=0, post_blasst_vv_tiles_dropped=0)
+        if arm == "baseline":
+            self.counts.update(pure_off_diagonal_vv_tiles=0, pure_off_diagonal_vv_survivors=0)
 
     def start_layer(self, layer, previous, tile_size):
         self.drops = {}
@@ -52,12 +54,14 @@ class PostBLASSTTiles:
             if not prior_keys:
                 return skip
             reference_skip = skip.cpu()
+            self.counts["pure_off_diagonal_vv_tiles"] += len(prior_keys) * reference_skip.shape[1]
             # A surviving diagonal gives every query its own key. Otherwise set aside
             # one surviving off-diagonal tile with a valid key for every query row.
             diagonal_visible = score_tiles[0, :, :, query, :].isfinite().any(-1).all(-1).cpu()
             eligible = []
             for head, mask in enumerate(reference_skip[0].tolist()):
                 survivors = [key for key in prior_keys if not mask[key]]
+                self.counts["pure_off_diagonal_vv_survivors"] += len(survivors)
                 if survivors and (mask[query] or not diagonal_visible[head]):
                     keys = torch.tensor(survivors, device=score_tiles.device)
                     visible = score_tiles[0, head].index_select(1, keys).isfinite().any(-1).all(0).tolist()

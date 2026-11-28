@@ -76,11 +76,10 @@ def test_image_benchmark_random_matches_pair_budget_per_prompt_and_layer(monkeyp
 
 def test_image_benchmark_post_blasst_uses_shared_survivors_and_matches_whole_tiles(monkeypatch):
     ba = study.ba
-    monkeypatch.setattr(ba, "TILE", 2)
     monkeypatch.setitem(ba.STATE, "tv_guided_vv", None)
     monkeypatch.setitem(ba.STATE, "ln_lam", 0.)
     monkeypatch.setitem(ba.STATE, "collect_stats", False)
-    args = Namespace(comparison="post-blasst-tiles", start_layer=1, drop_percent=50, seed=7)
+    args = Namespace(comparison="post-blasst-tiles", start_layer=1, drop_percent=50, seed=7, tile_size=2)
     model = Namespace(config=Namespace(image_token_id=99, video_token_id=100,
                                        text_config=Namespace(num_hidden_layers=3)))
     ids = torch.tensor([[1, 2, *([99] * 8), 3, 4]])
@@ -111,6 +110,8 @@ def test_image_benchmark_post_blasst_uses_shared_survivors_and_matches_whole_til
     assert not ref
     assert [counts["post_blasst_vv_candidates"] for counts in totals.values()] == [24, 24, 24]
     assert [counts["post_blasst_vv_tiles_dropped"] for counts in totals.values()] == [0, 12, 12]
+    assert totals["baseline"]["pure_off_diagonal_vv_tiles"] == 24
+    assert totals["baseline"]["pure_off_diagonal_vv_survivors"] == 24
     assert all(counts["vv_pairs_bypassed"] == 0 for counts in totals.values())
 
 

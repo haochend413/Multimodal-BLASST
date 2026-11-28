@@ -49,6 +49,7 @@ class PrefillRun:
         self.arm = arm
         self.reference_masks = reference_masks
         self.comparison = getattr(args, "comparison", "pair-matched")
+        self.tile_size = getattr(args, "tile_size", ba.TILE)
         self.policy = None
         self.prompt_ids = sha256()
         self.counts = Counter(visual_prompts=0, text_only_prompts=0, vv_pairs=0, vv_pairs_bypassed=0,
@@ -123,7 +124,7 @@ class PrefillRun:
                     baseline_key, reference = self.reference_masks.get(prompt_number, (None, None))
                 if baseline_key != prompt_key:
                     raise RuntimeError(f"{self.arm} arm did not receive baseline visual prompt {prompt_number}")
-            tile_pruning = PostBLASSTTiles(visual, ba.TILE, self.arm, self.args.drop_percent, drop_seed, reference)
+            tile_pruning = PostBLASSTTiles(visual, self.tile_size, self.arm, self.args.drop_percent, drop_seed, reference)
         elif self.arm == "random":
             guided_key, self.guided_layers = self.reference_masks.pop(prompt_number, (None, None))
             if guided_key != prompt_key:
@@ -138,7 +139,7 @@ class PrefillRun:
                 drop_seed += ":full-vv-random"
         token_drop_percent = 0 if self.arm == "baseline" or tile_pruning is not None else self.args.drop_percent
         self.policy = TVGuidedVV(
-            visual, ba.TILE, None, token_gate="vv", start_layer=self.args.start_layer,
+            visual, self.tile_size, None, token_gate="vv", start_layer=self.args.start_layer,
             token_drop_percent=token_drop_percent, full_vv=self.comparison == "full-vv", tile_pruning=tile_pruning,
             random_drop=self.arm != "guided", drop_seed=drop_seed, replay=replay,
         )
@@ -191,6 +192,8 @@ def main():
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--comparison", choices=("pair-matched", "full-vv", "post-blasst-tiles"),
                         default="pair-matched", help="guided versus random V→V comparison")
+    parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
+                        help="square prefill tile size for post-blasst-tiles (default: 32)")
     parser.add_argument("--limit", type=int, help="pilot size per task; MME requires full question pairs")
     parser.add_argument("--output", type=Path, help="JSON summary path (default: derived from settings in ~/blasst-results)")
     args = parser.parse_args()
@@ -202,6 +205,9 @@ def main():
     if (args.start_layer < 1 or not 0 < args.drop_percent < 100
             or not all(0 < lam <= 1 for lam in (args.prefill_lambda, args.decode_lambda))):
         parser.error("use a positive start layer, drop percentage in (0, 100), and lambdas in (0, 1]")
+    if args.tile_size is not None and args.comparison != "post-blasst-tiles":
+        parser.error("--tile-size requires --comparison post-blasst-tiles")
+    args.tile_size = args.tile_size or (32 if args.comparison == "post-blasst-tiles" else ba.TILE)
     if not torch.cuda.is_available():
         parser.error("a CUDA GPU is required")
 
@@ -231,7 +237,10 @@ def main():
     if config.text_config._attn_implementation != "blasst":
         raise RuntimeError("Transformers did not activate BLASST for the language model")
 
-    settings = {key: value for key, value in vars(args).items() if key not in ("output", "benchmarks", "comparison")}
+    settings = {key: value for key, value in vars(args).items()
+                if key not in ("output", "benchmarks", "comparison", "tile_size")}
+    if args.comparison == "post-blasst-tiles":
+        settings["tile_size"] = args.tile_size
     settings["random_control"] = {
         "pair-matched": "matched_rows_and_causal_vv_pairs",
         "full-vv": "matched_rows_with_full_vv",
@@ -263,11 +272,17 @@ def main():
             arm["percent_of_baseline"] = 100 * arm["score"] / baseline if baseline else None
         guided, random = (results[arm]["score"] for arm in ("guided", "random"))
         winner = "tie" if guided == random else max(("guided", "random"), key=lambda arm: results[arm]["score"])
+        counts = results["random"]["counts"]
+        if args.comparison == "post-blasst-tiles" and not counts["post_blasst_vv_tiles_dropped"]:
+            winner = "no comparison (zero tile drops)"
         result["benchmarks"][name] = dict(task=task, primary_metrics=primary_metrics, arms=results, winner=winner)
         write_json(output, result)
         print(f"{name} · " + " · ".join(f"{arm} {values['score']:.4g}" for arm, values in results.items()))
-        counts = results["random"]["counts"]
         if args.comparison == "post-blasst-tiles":
+            baseline_counts = results["baseline"]["counts"]
+            print(f"{args.tile_size}×{args.tile_size} prefill: BLASST kept "
+                  f"{baseline_counts['pure_off_diagonal_vv_survivors']:,} of "
+                  f"{baseline_counts['pure_off_diagonal_vv_tiles']:,} pure off-diagonal V→V tiles.")
             print(f"Guided and random each masked {counts['post_blasst_vv_tiles_dropped']:,} of "
                   f"{counts['post_blasst_vv_candidates']:,} eligible surviving V→V tiles after scoring.")
         else:
