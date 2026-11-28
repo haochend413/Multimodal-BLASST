@@ -35,6 +35,13 @@ BENCHMARKS = {
 }
 
 
+def mmmu_visuals(doc):
+    """Adapt MMMU's keyword-only image option to lmms-eval's visual callback."""
+    from lmms_eval.tasks.mmmu.utils import mmmu_doc_to_visual
+
+    return mmmu_doc_to_visual(doc)
+
+
 class PrefillRun:
     def __init__(self, args, arm, guided_masks):
         self.args = args
@@ -125,8 +132,10 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     ba.STATE["collect_stats"] = False
     hook = model.model.register_forward_pre_hook(run.before_forward, with_kwargs=True)
     try:
+        # lmms-eval 0.7.4 passes its prompt options positionally to visual callbacks with two parameters.
+        task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
         report = simple_evaluate(
-            model=model, tasks=[task], task_manager=task_manager, batch_size=1, num_fewshot=0,
+            model=model, tasks=[task_config], task_manager=task_manager, batch_size=1, num_fewshot=0,
             limit=args.limit, bootstrap_iters=0, log_samples=False,
             gen_kwargs="max_new_tokens=128" if task == "vizwiz_vqa_val" else None,
             cli_args=SimpleNamespace(output_path=str(side_output), process_with_media=False),
