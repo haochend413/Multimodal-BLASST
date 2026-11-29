@@ -11,12 +11,14 @@ from numbers import Real
 from pathlib import Path
 from random import Random
 from types import SimpleNamespace
+import zlib
 
 import torch
 
 import blasst_attn as ba
 from attention_study import visual_token_mask
-from binary_phase_controls import random_prefill_gate
+from binary_phase_controls import DecodeBudgets, random_prefill_gate
+from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS, DecodeVisualLinks
 from post_blasst_tiles import PostBLASSTTiles
 from tile_calibration import write_json
 from tv_guided_vv import TVGuidedVV
@@ -34,6 +36,8 @@ BENCHMARKS = {
     "VizWiz": ("vizwiz_vqa_val", "exact_match,none"),
     "OCRBench": ("ocrbench", "ocrbench_accuracy,none"),
 }
+ANY_VOTE_BENCHMARKS = ("MMBench", "GQA", "POPE", "ScienceQA", "AI2D", "VizWiz", "OCRBench")
+EVAL_SEEDS = dict(random_seed=0, numpy_random_seed=1234, torch_random_seed=1234, fewshot_random_seed=1234)
 
 
 def mmmu_visuals(doc):
@@ -114,6 +118,9 @@ class PrefillRun:
         prompt_number = self.counts["visual_prompts"]
         self.prompt_key = prompt_key
         drop_seed = f"{self.args.seed}:{prompt_number}:{prompt_key}"
+        self.start_visual_prompt(visual, prompt_number, drop_seed)
+
+    def start_visual_prompt(self, visual, prompt_number, drop_seed):
         replay = None
         tile_pruning = None
         if self.comparison == "post-blasst-tiles":
@@ -123,12 +130,12 @@ class PrefillRun:
                     baseline_key, reference = self.reference_masks.pop(prompt_number, (None, None))
                 else:
                     baseline_key, reference = self.reference_masks.get(prompt_number, (None, None))
-                if baseline_key != prompt_key:
+                if baseline_key != self.prompt_key:
                     raise RuntimeError(f"{self.arm} arm did not receive baseline visual prompt {prompt_number}")
             tile_pruning = PostBLASSTTiles(visual, self.tile_size, self.arm, self.args.drop_percent, drop_seed, reference)
         elif self.arm == "random":
             guided_key, self.guided_layers = self.reference_masks.pop(prompt_number, (None, None))
-            if guided_key != prompt_key:
+            if guided_key != self.prompt_key:
                 raise RuntimeError(f"Random arm did not receive the same visual prompt {prompt_number} as guided")
             if self.comparison == "pair-matched":
                 replay = random_prefill_gate(
@@ -153,13 +160,60 @@ class PrefillRun:
         ba.STATE["tv_guided_vv"] = self.policy
 
 
+class DecodeRun(PrefillRun):
+    def __init__(self, args, arm, reference_masks):
+        super().__init__(args, arm, reference_masks)
+        self.counts = Counter(visual_prompts=0, text_only_prompts=0)
+        if arm != "baseline":
+            self.counts.update(dict.fromkeys((*DECODE_LINK_COUNTS, *DECODE_HISTORY_COUNTS), 0))
+        if arm == "random":
+            self.counts.update(decode_tiles_reassigned=0, random_only_head_steps=0, guided_only_head_steps=0)
+
+    def start_visual_prompt(self, visual, prompt_number, drop_seed):
+        if self.arm == "baseline":
+            return
+        budgets = DecodeBudgets()
+        if self.arm == "random":
+            guided_key, packed = self.reference_masks.pop(prompt_number, (None, None))
+            if guided_key != self.prompt_key:
+                raise RuntimeError(f"Random arm did not receive the same visual prompt {prompt_number} as guided")
+            budgets.steps.update({int(layer): steps for layer, steps in json.loads(zlib.decompress(packed)).items()})
+            budgets = DecodeBudgets(Random(f"{drop_seed}:decode"), budgets)
+        self.policy = DecodeVisualLinks(visual, self.tile_size, extend_history=True, budgets=budgets)
+        ba.STATE["decode_visual_links"] = self.policy
+
+    def finish_prompt(self):
+        if self.policy is None:
+            return
+        if len(self.policy.layers) != self.num_layers:
+            raise RuntimeError("Did not record links for every language-model prefill layer")
+        self.counts.update(self.policy.counts)
+        budgets = self.policy.budgets
+        if self.arm == "guided":
+            # Only retain the compressed replay trace across prompts.
+            packed = zlib.compress(json.dumps(budgets.steps, separators=(",", ":")).encode())
+            self.reference_masks[self.counts["visual_prompts"]] = self.prompt_key, packed
+        else:
+            self.counts["decode_tiles_reassigned"] += budgets.tiles_reassigned
+            self.counts["random_only_head_steps"] += budgets.tail_head_steps
+            self.counts["guided_only_head_steps"] += sum(
+                max(len(steps) - len(budgets.steps[layer]), 0) * len(steps[0][0])
+                for layer, steps in budgets.source.steps.items() if steps
+            )
+        self.policy = None
+        ba.STATE["decode_visual_links"] = None
+
+
 def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_manager, reference_masks):
-    run = PrefillRun(args, arm, reference_masks)
+    runner = DecodeRun if getattr(args, "comparison", None) == "decode-only" else PrefillRun
+    run = runner(args, arm, reference_masks)
     ba.set_threshold(args.prefill_lambda)
     ba.set_decode_threshold(args.decode_lambda)
     old_policy = ba.STATE["tv_guided_vv"]
+    old_links = ba.STATE["decode_visual_links"]
     old_stats = ba.STATE["collect_stats"]
     ba.STATE["tv_guided_vv"] = None
+    ba.STATE["decode_visual_links"] = None
     ba.STATE["collect_stats"] = False
     hook = model.model.register_forward_pre_hook(run.before_forward, with_kwargs=True)
     try:
@@ -170,11 +224,13 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
             limit=args.limit, bootstrap_iters=0, log_samples=False,
             gen_kwargs="max_new_tokens=128" if task == "vizwiz_vqa_val" else None,
             cli_args=SimpleNamespace(output_path=str(side_output), process_with_media=False),
+            **EVAL_SEEDS,
         )
         run.finish_prompt()
     finally:
         hook.remove()
         ba.STATE["tv_guided_vv"] = old_policy
+        ba.STATE["decode_visual_links"] = old_links
         ba.STATE["collect_stats"] = old_stats
     if not run.counts["visual_prompts"]:
         raise RuntimeError(f"{task}: no image prompts reached BLASST")
@@ -190,30 +246,44 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("benchmarks", nargs="*", metavar="BENCHMARK", help="default: all nine benchmarks")
+    parser.add_argument("benchmarks", nargs="*", metavar="BENCHMARK",
+                        help="default: all nine benchmarks, or the seven any-vote benchmarks for decode-only")
     parser.add_argument("--model", default="Qwen/Qwen2.5-VL-7B-Instruct")
     parser.add_argument("--drop-percent", type=float, help="fixed visual drop percentage (default: 85)")
-    parser.add_argument("--start-layer", type=int, default=8)
+    parser.add_argument("--start-layer", type=int, help="first gated prefill layer (default: 8)")
     parser.add_argument("--prefill-lambda", type=float, default=.9)
     parser.add_argument("--decode-lambda", type=float, default=.1)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--comparison", choices=("pair-matched", "row-matched", "any-vote", "full-vv", "post-blasst-tiles"),
-                        default="pair-matched", help="guided versus random V→V comparison")
+    parser.add_argument("--comparison",
+                        choices=("pair-matched", "row-matched", "any-vote", "full-vv", "post-blasst-tiles", "decode-only"),
+                        default="pair-matched", help="guided versus random attention comparison")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
                         help="square prefill tile size for post-blasst-tiles (default: 32)")
     parser.add_argument("--limit", type=int, help="pilot size per task; MME requires full question pairs")
     parser.add_argument("--output", type=Path, help="JSON summary path (default: derived from settings in ~/blasst-results)")
     args = parser.parse_args()
-    benchmarks = list(dict.fromkeys(args.benchmarks or BENCHMARKS))
+    decode_only = args.comparison == "decode-only"
+    if decode_only and not args.benchmarks and args.limit is None:
+        args.limit = 1000
+    defaults = ANY_VOTE_BENCHMARKS if decode_only else BENCHMARKS
+    benchmarks = list(dict.fromkeys(args.benchmarks or defaults))
     if unknown := set(benchmarks) - BENCHMARKS.keys():
         parser.error(f"unknown benchmark(s): {', '.join(sorted(unknown))}. Choose from {', '.join(BENCHMARKS)}")
     if args.limit is not None and (args.limit < 1 or "MME" in benchmarks):
         parser.error("--limit must be positive and requires a selection without MME, whose scoring uses complete pairs")
-    if args.start_layer < 1 or not all(0 < lam <= 1 for lam in (args.prefill_lambda, args.decode_lambda)):
-        parser.error("use a positive start layer and lambdas in (0, 1]")
-    if args.comparison == "any-vote":
+    if not all(0 < lam <= 1 for lam in (args.prefill_lambda, args.decode_lambda)):
+        parser.error("lambdas must be in (0, 1]")
+    if decode_only:
+        if args.start_layer is not None:
+            parser.error("--comparison decode-only uses all decode layers; omit --start-layer")
+    else:
+        if args.start_layer is None:
+            args.start_layer = 8
+        if args.start_layer < 1:
+            parser.error("--start-layer must be positive")
+    if args.comparison in ("any-vote", "decode-only"):
         if args.drop_percent is not None:
-            parser.error("--comparison any-vote derives the drop count from votes; omit --drop-percent")
+            parser.error(f"--comparison {args.comparison} derives the drop count from links; omit --drop-percent")
     elif args.drop_percent is None:
         args.drop_percent = 85.
     elif not 0 < args.drop_percent < 100:
@@ -244,7 +314,7 @@ def main():
     if model.world_size != 1:
         parser.error("run this benchmark driver on one GPU in one process")
     config = model.model.config
-    if args.start_layer >= config.text_config.num_hidden_layers:
+    if args.start_layer is not None and args.start_layer >= config.text_config.num_hidden_layers:
         parser.error("--start-layer is outside the language model")
     model.model.set_attn_implementation({"text_config": "blasst", "vision_config": "sdpa"})
     if config.text_config._attn_implementation != "blasst":
@@ -260,10 +330,12 @@ def main():
         "any-vote": "matched_rows_with_any_vote",
         "full-vv": "matched_rows_with_full_vv",
         "post-blasst-tiles": "matched_post_blasst_vv_tiles",
+        "decode-only": "matched_decode_visual_tile_widths",
     }[args.comparison]
     result = dict(settings=settings, lmms_eval_version=version("lmms_eval"),
                   transformers_version=version("transformers"), requested_benchmarks=benchmarks, benchmarks={})
     fingerprint = sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()[:12]
+    result["evaluation"] = dict(num_fewshot=0, selection="first examples in each task split", **EVAL_SEEDS)
     output = args.output or Path.home() / "blasst-results" / f"image-benchmarks-{fingerprint}.json"
     print(f"Output: {output}", flush=True)
     for name in benchmarks:
@@ -293,7 +365,13 @@ def main():
         result["benchmarks"][name] = dict(task=task, primary_metrics=primary_metrics, arms=results, winner=winner)
         write_json(output, result)
         print(f"{name} · " + " · ".join(f"{arm} {values['score']:.4g}" for arm, values in results.items()))
-        if args.comparison == "post-blasst-tiles":
+        if decode_only:
+            print(f"Decode T→V QK keys bypassed: guided {results['guided']['counts']['decode_visual_keys_bypassed']:,}, "
+                  f"random {counts['decode_visual_keys_bypassed']:,}. "
+                  f"Random reassigned {counts['decode_tiles_reassigned']:,} tiles.")
+            print(f"Unshared head-steps after EOS: guided {counts['guided_only_head_steps']:,}, "
+                  f"random {counts['random_only_head_steps']:,}.")
+        elif args.comparison == "post-blasst-tiles":
             baseline_counts = results["baseline"]["counts"]
             print(f"{args.tile_size}×{args.tile_size} prefill: BLASST kept "
                   f"{baseline_counts['pure_off_diagonal_vv_survivors']:,} of "

@@ -11,7 +11,7 @@ import torch
 import attention_study as study
 from binary_phase_controls import DecodeBudgets, random_prefill_gate
 from post_blasst_tiles import PostBLASSTTiles
-from run_image_benchmarks import PrefillRun
+from run_image_benchmarks import DecodeRun, PrefillRun
 
 
 def test_random_prefill_preserves_exact_row_and_pair_budgets():
@@ -113,6 +113,47 @@ def test_image_benchmark_any_vote_uses_previous_layer_and_matches_variable_rows(
         assert run.counts["gateable_rows"] == 8
         assert run.counts["dropped_rows"] == (0 if arm == "baseline" else 5)
     assert not reference
+
+
+def test_image_benchmark_decode_only_preserves_prefill_and_matches_shared_decode_steps(monkeypatch):
+    ba = study.ba
+    monkeypatch.setattr(ba, "TILE", 2)
+    for key, value in dict(decode_visual_links=None, tv_guided_vv=None, collect_stats=False,
+                           ln_lam=math.log(.9), decode_override=True, decode_lam=.1,
+                           decode_enabled=True).items():
+        monkeypatch.setitem(ba.STATE, key, value)
+    args = Namespace(comparison="decode-only", seed=7, tile_size=2)
+    model = Namespace(config=Namespace(image_token_id=99, video_token_id=100,
+                                       text_config=Namespace(num_hidden_layers=1)))
+    ids = torch.tensor([[1, 2, 99, 99, 99, 99, 3, 4]])
+    layer = Namespace(layer_idx=0)
+    q = torch.tensor([1., 0.]).view(1, 1, 1, 2).expand(1, 1, 8, 2)
+    k = torch.tensor([[[[2., 0.], [2., 0.], [6., 12.], [6., 12.],
+                        [0., 3.], [0., 3.], [2., 10.], [2., 10.]]]])
+    decode_query = torch.tensor([[[[0., 1.]]]])
+    reference = {}
+    prefill_outputs = {}
+    first_step = {}
+    stats = {}
+    for arm in ("baseline", "guided", "random"):
+        run = DecodeRun(args, arm, reference)
+        run.before_forward(model, (), {"input_ids": ids})
+        prefill_outputs[arm], _ = ba.blasst_attention_forward(layer, q, k, k, None, scaling=1.)
+        if arm != "baseline":
+            for count in range(1, 3 if arm == "random" else 2):
+                cache = torch.cat((k, k.new_zeros(1, 1, count, 2)), dim=2)
+                output, _ = ba.blasst_attention_forward(layer, decode_query, cache, cache, None, scaling=1.)
+                assert output.isfinite().all()
+                if count == 1:
+                    first_step[arm] = run.policy.counts["decode_visual_keys_bypassed"]
+        run.finish_prompt()
+        stats[arm] = run.counts
+    assert not reference
+    for arm in ("guided", "random"):
+        torch.testing.assert_close(prefill_outputs["baseline"], prefill_outputs[arm], atol=0, rtol=0)
+    assert first_step == {"guided": 2, "random": 2}
+    assert stats["random"]["random_only_head_steps"] == 1
+    assert stats["random"]["guided_only_head_steps"] == 0
 
 
 def test_image_benchmark_post_blasst_uses_shared_survivors_and_matches_whole_tiles(monkeypatch):

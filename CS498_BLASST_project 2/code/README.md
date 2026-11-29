@@ -357,6 +357,34 @@ python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst
 All comparisons use standard BLASST before the start layer and in decode.
 Each comparison has its own generated report path.
 
+#### Decode-only visual links
+
+Run the corresponding decode-only experiment with the settings of the
+1,000-example any-vote prefill run:
+
+```bash
+python code/run_image_benchmarks.py --comparison decode-only
+```
+
+This selects the first 1,000 examples per task for MMBench, GQA, POPE,
+ScienceQA, AI2D, VizWiz, and OCRBench. It uses Qwen2.5-VL-7B-Instruct,
+zero-shot greedy generation with the task's generation settings, prefill
+λ = 0.9, decode λ = 0.1, and random-mask seed 7. The runner records these
+settings and the harness seeds in the report. Supply benchmark names and
+`--limit` for a smaller pilot, for example
+`python code/run_image_benchmarks.py POPE --comparison decode-only --limit 100`.
+
+All arms run standard BLASST in prefill, with 128×128 tiles. Guided records
+T→V links during prefill and uses the linked visual key tiles of retained
+text positions at every decode layer, extending the history with generated
+tokens. In shared decode steps, random matches the number of selected
+visual tiles in each width group per prompt, layer, and head. This matches
+both tile and visual key counts. The report counts extra head-steps when
+generation ends at different times. For steps beyond guided's EOS, random
+uses guided's last recorded budget or computes all visual keys if no
+guided decode step ran. The first answer token comes from the shared
+prefill policy.
+
 #### VizWiz-LF long-answer benchmark
 
 ```bash
