@@ -380,8 +380,10 @@ text positions at every decode layer, extending the history with generated
 tokens. In shared decode steps, random samples individual visible visual
 keys without replacement and matches the number of keys guided selected
 per prompt, layer, and head. This matches the T→V QK pair budget. The
-selected keys can cover different numbers of tiles. The report counts
-key selections that differ on shared steps and extra head-steps when
+selected keys can cover different numbers of tiles. The report breaks
+shared head-steps down by whether they kept all, some, or none of their
+visible visual keys. It also reports the share of retained keys that random
+changed on partially kept steps. The report counts extra head-steps when
 generation ends at different times. For steps beyond guided's EOS, random
 uses guided's last recorded budget or computes all visual keys if no
 guided decode step ran. The first answer token comes from the shared

@@ -216,10 +216,10 @@ def test_post_blasst_tiles_protects_a_key_if_blasst_skips_the_diagonal():
 
 
 def test_random_decode_key_sampling_can_change_choices_across_distinct_tile_widths():
-    allowed = torch.tensor([[True] * 6, [True, False, True, True, True, True]])
+    allowed = torch.tensor([[True] * 6, [True, False, True, True, True, True], [True] * 6, [False] * 6])
     columns = torch.tensor([0, 1, 1, 2, 2, 2])
-    selected = torch.tensor([[False, True, False], [False, False, False]])
-    fallback = torch.tensor([False, True])
+    selected = torch.tensor([[False, True, False], *([[False] * 3] * 3)])
+    fallback = torch.tensor([False, True, False, False])
     guided_keys = allowed & (selected[:, columns] | fallback[:, None])
     source = DecodeBudgets()
     source.select(0, allowed, columns, selected, fallback)
@@ -231,10 +231,16 @@ def test_random_decode_key_sampling_can_change_choices_across_distinct_tile_widt
     assert torch.equal(used_fallback, fallback)
     assert random.keys_reassigned == int((keys & ~guided_keys).sum()) > 0
     assert torch.equal(keys[1], guided_keys[1])
+    assert random.shared_key_counts == {
+        "shared_all_kept_head_steps": 1, "shared_partial_head_steps": 1,
+        "shared_all_dropped_head_steps": 1, "shared_no_visual_keys_head_steps": 1,
+        "shared_fallback_head_steps": 1, "shared_kept_visual_keys": 7, "shared_partial_kept_visual_keys": 2,
+    }
     tail_keys, _ = random.select_keys(0, allowed, columns, selected, fallback)
     assert torch.equal(tail_keys.sum(-1), guided_keys.sum(-1))
-    assert random.tail_head_steps == 2
+    assert random.tail_head_steps == 4
     assert random.keys_reassigned == int((keys & ~guided_keys).sum())
+    assert random.shared_key_counts["shared_kept_visual_keys"] == 7
 
 
 def test_random_decode_preserves_tiles_pairs_and_fallback_and_reports_extra_steps():

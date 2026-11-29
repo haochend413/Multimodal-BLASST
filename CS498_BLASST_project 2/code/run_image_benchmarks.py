@@ -17,7 +17,7 @@ import torch
 
 import blasst_attn as ba
 from attention_study import visual_token_mask
-from binary_phase_controls import DecodeBudgets, random_prefill_gate
+from binary_phase_controls import DECODE_KEY_BUDGET_COUNTS, DecodeBudgets, random_prefill_gate
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS, DecodeVisualLinks
 from post_blasst_tiles import PostBLASSTTiles
 from tile_calibration import write_json
@@ -168,6 +168,7 @@ class DecodeRun(PrefillRun):
             self.counts.update(dict.fromkeys((*DECODE_LINK_COUNTS, *DECODE_HISTORY_COUNTS), 0))
         if arm == "random":
             self.counts.update(decode_visual_keys_reassigned=0, random_only_head_steps=0, guided_only_head_steps=0)
+            self.counts.update(dict.fromkeys(DECODE_KEY_BUDGET_COUNTS, 0))
 
     def start_visual_prompt(self, visual, prompt_number, drop_seed):
         if self.arm == "baseline":
@@ -195,6 +196,7 @@ class DecodeRun(PrefillRun):
             self.reference_masks[self.counts["visual_prompts"]] = self.prompt_key, packed
         else:
             self.counts["decode_visual_keys_reassigned"] += budgets.keys_reassigned
+            self.counts.update(budgets.shared_key_counts)
             self.counts["random_only_head_steps"] += budgets.tail_head_steps
             self.counts["guided_only_head_steps"] += sum(
                 max(len(steps) - len(budgets.steps[layer]), 0) * len(steps[0][0])
@@ -369,6 +371,15 @@ def main():
             print(f"Decode T→V QK keys bypassed: guided {results['guided']['counts']['decode_visual_keys_bypassed']:,}, "
                   f"random {counts['decode_visual_keys_bypassed']:,}. "
                   f"Random reassigned {counts['decode_visual_keys_reassigned']:,} visual keys on shared steps.")
+            print(f"Shared head-steps: all kept {counts['shared_all_kept_head_steps']:,}, "
+                  f"partially kept {counts['shared_partial_head_steps']:,}, "
+                  f"all dropped {counts['shared_all_dropped_head_steps']:,}, "
+                  f"no visual keys {counts['shared_no_visual_keys_head_steps']:,}, "
+                  f"fallback {counts['shared_fallback_head_steps']:,}.")
+            partial_kept = counts["shared_partial_kept_visual_keys"]
+            if partial_kept:
+                fraction = counts["decode_visual_keys_reassigned"] / partial_kept
+                print(f"Random changed {fraction:.2%} of retained visual keys on partially kept shared steps.")
             print(f"Unshared head-steps after EOS: guided {counts['guided_only_head_steps']:,}, "
                   f"random {counts['random_only_head_steps']:,}.")
         elif args.comparison == "post-blasst-tiles":

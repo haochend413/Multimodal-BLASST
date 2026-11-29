@@ -1,11 +1,17 @@
 """Matched random masks and synchronized generation timing for binary attention."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from math import ceil
 from random import Random
 from time import perf_counter
 
 import torch
+
+DECODE_KEY_BUDGET_COUNTS = (
+    "shared_all_kept_head_steps", "shared_partial_head_steps", "shared_all_dropped_head_steps",
+    "shared_no_visual_keys_head_steps", "shared_fallback_head_steps", "shared_kept_visual_keys",
+    "shared_partial_kept_visual_keys",
+)
 
 
 def random_prefill_gate(visual_positions, guided, rng):
@@ -47,6 +53,7 @@ class DecodeBudgets:
         self.tail_head_steps = 0
         self.tiles_reassigned = 0
         self.keys_reassigned = 0
+        self.shared_key_counts = Counter()
 
     @staticmethod
     def _widths(allowed, columns, selected):
@@ -105,7 +112,18 @@ class DecodeBudgets:
         in_budget = torch.arange(allowed.shape[-1], device=allowed.device) < keep
         randomized = torch.zeros_like(allowed).scatter_(1, order, in_budget)
         if shared_step:
-            self.keys_reassigned += int((randomized & ~guided).sum())
+            visible = allowed.sum(-1, keepdim=True)
+            has_keys = visible > 0
+            partial = (keep > 0) & (keep < visible)
+            all_kept, partial_steps, all_dropped, no_keys, total_kept, partial_kept, reassigned = torch.stack((
+                (has_keys & (keep == visible)).sum(), partial.sum(), (has_keys & (keep == 0)).sum(),
+                (~has_keys).sum(), keep.sum(), keep.masked_fill(~partial, 0).sum(),
+                (randomized & ~guided).sum(),
+            )).tolist()
+            self.shared_key_counts.update(dict(zip(DECODE_KEY_BUDGET_COUNTS, (
+                all_kept, partial_steps, all_dropped, no_keys, sum(prior_fallback), total_kept, partial_kept,
+            ))))
+            self.keys_reassigned += reassigned
         return randomized, torch.tensor(prior_fallback, device=fallback.device)
 
 

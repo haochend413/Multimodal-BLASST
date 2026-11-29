@@ -1,11 +1,14 @@
 """Verify prefill masks, text-only selection and sparse decode against small fixtures."""
 import math
+from random import Random
 from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import blasst_attn as ba
+from binary_phase_controls import DecodeBudgets
 from decode_visual_links import DecodeVisualLinks
 
 
@@ -50,6 +53,51 @@ def test_prefill_links_drive_sparse_decode_and_head_local_fallback(monkeypatch):
     assert policy.counts["decode_visual_tiles"] == 4
     assert policy.counts["decode_visual_tiles_bypassed"] == 1
     assert policy.counts["decode_visual_keys_bypassed"] == 2
+
+
+def test_key_matched_decode_computes_only_selected_visual_dot_products(monkeypatch):
+    class VisualDotProducts(TorchDispatchMode):
+        pairs = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            # The visual gather feeds [selected pairs, 1, head_dim] to
+            # the elementwise QK product. Text QK uses a matrix multiply.
+            if func == torch.ops.aten.mul.Tensor and all(
+                isinstance(tensor, torch.Tensor) and tensor.ndim == 3 for tensor in args[:2]
+            ):
+                self.pairs += args[0].shape[0]
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(ba, "TILE", 2)
+    monkeypatch.setitem(ba.STATE, "collect_stats", False)
+    monkeypatch.setitem(ba.STATE, "ln_lam", math.log(.9))
+    monkeypatch.setitem(ba.STATE, "decode_override", False)
+    monkeypatch.setitem(ba.STATE, "decode_enabled", True)
+    module = SimpleNamespace(layer_idx=0)
+    visual = torch.tensor([False, False, True, True, True, True, False, False])
+    prefill_q = torch.tensor([1., 0.]).view(1, 1, 1, 2).expand(1, 1, 8, 2)
+    prefill_k = torch.tensor([[[[2., 0.], [2., 0.], [6., 12.], [6., 12.],
+                                [0., 3.], [0., 3.], [2., 10.], [2., 10.]]]])
+    decode_q = torch.tensor([[[[0., 1.]]]])
+    decode_k = torch.cat((prefill_k, prefill_k.new_zeros(1, 1, 1, 2)), dim=2)
+    # With one-hot values, each output coordinate is the weight of one cached key.
+    decode_v = torch.eye(9)[None, None]
+    guided_budget = DecodeBudgets()
+    visual_weights = []
+    for budget in (guided_budget, DecodeBudgets(Random(7), guided_budget, sample_keys=True)):
+        policy = DecodeVisualLinks(visual, 2, extend_history=True, budgets=budget)
+        monkeypatch.setitem(ba.STATE, "decode_visual_links", policy)
+        ba.blasst_attention_forward(module, prefill_q, prefill_k, prefill_k, None, scaling=1.)
+        with VisualDotProducts() as trace:
+            output, _ = ba.blasst_attention_forward(module, decode_q, decode_k, decode_v, None, scaling=1.)
+        weights = output[0, 0, 0, 2:6]
+        assert trace.pairs == 2
+        assert torch.count_nonzero(weights) == 2
+        assert policy.counts["decode_visual_keys_bypassed"] == 2
+        visual_weights.append(weights)
+    assert (visual_weights[0] > 0).tolist() == [True, True, False, False]
+    assert not torch.equal(visual_weights[0] > 0, visual_weights[1] > 0)
+    assert budget.keys_reassigned == int(((visual_weights[1] > 0) & (visual_weights[0] == 0)).sum())
 
 
 def test_mixed_key_tile_requires_visual_score_to_pass(monkeypatch):
