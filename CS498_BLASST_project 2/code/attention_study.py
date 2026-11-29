@@ -230,6 +230,8 @@ def _select_sample(args, parser, sample):
 def _default_output(args, manifest_sha256):
     settings = {name: value for name, value in vars(args).items()
                 if name not in ("output", "answer_protocol", "jl_probe")}
+    if not args.decode_key_match_study:
+        settings.pop("decode_key_match_study")
     settings["manifest_sha256"] = manifest_sha256
     encoded = json.dumps(settings, sort_keys=True, default=str).encode()
     fingerprint = hashlib.sha256(encoded).hexdigest()[:12]
@@ -243,6 +245,8 @@ def _default_output(args, manifest_sha256):
     elif args.tv_vv_token_percent is not None:
         parts.extend(("prefill-vv", f"keep{args.tv_vv_token_percent:g}",
                       f"layer{args.prefill_vv_start_layer or 1}"))
+    elif args.decode_key_match_study:
+        parts.extend(("decode-key-match", f"seed{args.random_seed}"))
     elif args.decode_tv_drop_sweep:
         rates = "_".join(f"{rate:g}" for rate in args.decode_tv_drop_sweep)
         parts.extend(("decode-tv", f"drop{rates[:24]}", f"seed{args.random_seed}"))
@@ -321,6 +325,8 @@ def main() -> None:
                        help="compare BLASST with prefill-only and decode-only binary T→T-guided T→V")
     tv_vv.add_argument("--binary-mask-study", action="store_true",
                        help="compare binary prefill V→V, growing decode T→V, and their combination")
+    tv_vv.add_argument("--decode-key-match-study", action="store_true",
+                       help="compare standard BLASST, guided decode, and random decode matched by visual key count")
     tv_vv.add_argument("--binary-tv-prefill-diagnostics", action="store_true",
                        help="compare linked and all-candidate staged T→V prefill")
     parser.add_argument("--matched-random", action="store_true",
@@ -418,7 +424,8 @@ def main() -> None:
         except ValueError:
             parser.error("--prefill-vv-lambda-sweep expects comma-separated lambdas in (0, 1]")
         args.prefill_vv_lambda_sweep = lambdas
-    query_study = args.prefill_visual_query_study or args.binary_mask_study or drop_study
+    mask_study = args.binary_mask_study or args.decode_key_match_study
+    query_study = args.prefill_visual_query_study or mask_study or drop_study
     if decode_link_study or binary_study or query_study:
         flag = "--decode-visual-links"
         if args.decode_visual_history_study:
@@ -429,14 +436,16 @@ def main() -> None:
             flag = "--prefill-visual-query-study"
         if args.binary_tv_prefill_diagnostics:
             flag = "--binary-tv-prefill-diagnostics"
-        if args.binary_mask_study:
+        if args.decode_key_match_study:
+            flag = "--decode-key-match-study"
+        elif args.binary_mask_study:
             flag = "--binary-mask-study"
         if drop_study:
             flag = "--prefill-vv-drop-sweep"
         if decode_drop_study:
             flag = "--decode-tv-drop-sweep"
         minimum = 1 if args.prefill_visual_query_study or drop_study else 2
-        needs_fixed_lambdas = args.binary_mask_study or args.binary_tv_prefill_diagnostics or drop_study or decode_drop_study
+        needs_fixed_lambdas = mask_study or args.binary_tv_prefill_diagnostics or drop_study or decode_drop_study
         if needs_fixed_lambdas and not args.prefill_vv_lambda_sweep and (
             not 0 < args.lam <= 1 or not 0 < (args.lam if args.decode_lambda is None else args.decode_lambda) <= 1
         ):
@@ -758,9 +767,10 @@ def _run_tv_vv_sweep(args, parser, samples):
     phase_study = getattr(args, "binary_tv_phase_study", False)
     diagnostics = getattr(args, "binary_tv_prefill_diagnostics", False)
     binary = getattr(args, "binary_tv_pipeline", False) or phase_study or diagnostics
-    mask_study = getattr(args, "binary_mask_study", False)
+    decode_key_match = getattr(args, "decode_key_match_study", False)
+    mask_study = getattr(args, "binary_mask_study", False) or decode_key_match
     timing = getattr(args, "time_modelopt", False)
-    matched_random = getattr(args, "matched_random", False)
+    matched_random = getattr(args, "matched_random", False) or decode_key_match
     query_study = getattr(args, "prefill_visual_query_study", False)
     prefill_drop_rates = getattr(args, "prefill_vv_drop_sweep", None)
     drop_highest = getattr(args, "prefill_vv_drop_highest", False)
@@ -771,6 +781,8 @@ def _run_tv_vv_sweep(args, parser, samples):
         for rate in drop_rates:
             name = f"{drop_phase}_drop_{str(rate).removesuffix('.0')}"
             variants.extend(((name, rate), (f"{name}_random", rate)))
+    elif decode_key_match:
+        variants.extend((("decode_binary", "decode"), ("decode_binary_random", "decode")))
     elif mask_study:
         variants.extend((("prefill_binary", "prefill"), ("decode_binary", "decode"),
                          ("combined_binary", "combined")))
@@ -821,6 +833,11 @@ def _run_tv_vv_sweep(args, parser, samples):
             if drop_highest and not name.endswith("_random"):
                 method = "Highest T→V frequency"
             report["variant_labels"][name] = f"{method} drop {rate:g}%"
+    elif decode_key_match:
+        report.update(decode_key_match_study=True, random_seed=args.random_seed,
+                      image_max_pixels=args.image_max_pixels, max_prompt_tokens=args.max_tokens)
+        report["variant_labels"] = {"baseline": "Original BLASST", "decode_binary": "Guided decode",
+                                    "decode_binary_random": "Key-matched random decode"}
     elif mask_study:
         report["binary_mask_study"] = True
         report.update(image_max_pixels=args.image_max_pixels, max_prompt_tokens=args.max_tokens)
@@ -938,7 +955,7 @@ def _run_tv_vv_sweep(args, parser, samples):
                     if prefill:
                         run.gate_replay = random_prefill_gate(guided["visual_positions"], guided["prefill_gate"], rng)
                     if decode:
-                        run.decode_budgets = DecodeBudgets(rng, guided["decode_budgets"])
+                        run.decode_budgets = DecodeBudgets(rng, guided["decode_budgets"], sample_keys=decode_key_match)
             for phase in region_phases:
                 setattr(run, f"{phase}_region_max", threshold is not None)
             if sample:
@@ -964,7 +981,11 @@ def _run_tv_vv_sweep(args, parser, samples):
                         for layer, dropped in run.gate_replay.items()
                     )
                 if name.endswith("_random") and run.decode_budgets is not None:
-                    trace["random_decode_tiles_reassigned"] = run.decode_budgets.tiles_reassigned
+                    if decode_key_match:
+                        trace.update(run.decode_budgets.shared_key_counts)
+                        trace["random_decode_visual_keys_reassigned"] = run.decode_budgets.keys_reassigned
+                    else:
+                        trace["random_decode_tiles_reassigned"] = run.decode_budgets.tiles_reassigned
                     trace["random_decode_unmatched_head_steps"] = run.decode_budgets.tail_head_steps
                     trace["random_decode_guided_only_head_steps"] = sum(
                         (len(rows) - len(run.decode_budgets.steps[layer])) * len(rows[0][0])
@@ -1036,7 +1057,9 @@ def _run_tv_vv_sweep(args, parser, samples):
             policy = "binary pipeline" if binary else "decode visual links" if decode_links else "T→V-guided V→V"
             if query_study:
                 policy = "visual-query gates"
-            if mask_study:
+            if decode_key_match:
+                policy = "guided and key-matched random decode"
+            elif mask_study:
                 policy = "binary prefill and decode gates"
             if prefill_drop_rates:
                 policy = "frequency and random V→V query drops"
@@ -1181,7 +1204,7 @@ def collect(args, parser, benchmark, sample_id, score_stream: BinaryIO | None = 
 
 
 def _attach_study(args, recorder):
-    if getattr(args, "binary_mask_study", False):
+    if getattr(args, "binary_mask_study", False) or getattr(args, "decode_key_match_study", False):
         ba.STATE["observer"] = ba.STATE["qkv_hook"] = None
         if args.use_modelopt:
             ba.STATE["qkv_hook"] = modelopt_attention(args.lam, args.decode_lambda or args.lam, ba.TILE)
@@ -1385,7 +1408,7 @@ def _collect(args, parser, benchmark, sample_id, score_stream: BinaryIO | None) 
                     "generated_tokens": generated.shape[-1] - length,
                     **media_metadata,
                     "answer": processor.tokenizer.decode(generated[0, length:], skip_special_tokens=True)}
-    if getattr(args, "binary_mask_study", False):
+    if getattr(args, "binary_mask_study", False) or getattr(args, "decode_key_match_study", False):
         metadata["timing"] = timing
         if args.time_modelopt:
             return metadata

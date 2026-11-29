@@ -8,6 +8,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 
 from answer_benchmarks import ANSWER_BENCHMARKS, VQAV2
+from binary_phase_controls import DECODE_KEY_BUDGET_COUNTS
 from binary_tv_pipeline import BINARY_TV_COUNTS
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS
 from tile_calibration import write_json
@@ -19,7 +20,8 @@ TILE_COUNTS = ("prefill_tiles", "prefill_tiles_skipped", "decode_tiles", "decode
                "prefill_qk_bypassed", "visual_query_tokens_gateable", *DECODE_LINK_COUNTS, *DECODE_HISTORY_COUNTS, *TOKEN_GATE_COUNTS,
                *VISUAL_QUERY_COUNTS, *BINARY_TV_COUNTS,
                "random_decode_unmatched_head_steps", "random_decode_guided_only_head_steps",
-               "random_prefill_rows_reassigned", "random_decode_tiles_reassigned")
+               "random_prefill_rows_reassigned", "random_decode_tiles_reassigned",
+               "random_decode_visual_keys_reassigned", *DECODE_KEY_BUDGET_COUNTS)
 CASE_FIELDS = ("answer", "vqa_score", "rouge_l", "generated_tokens", "pure_vv_tiles", "vv_tiles_bypassed",
                "answer_changed", "candidate_audit", *TILE_COUNTS)
 PROTOCOLS_BY_METRIC = {protocol.metric: protocol for protocol in ANSWER_BENCHMARKS.values()}
@@ -168,7 +170,7 @@ def merge(paths, output):
                     "prefill_vv_start_layer",
                     "binary_tv_pipeline", "prefill_visual_query_study", "binary_mask_study",
                     "binary_tv_prefill_diagnostics", "prefill_vv_drop_sweep", "prefill_vv_drop_order",
-                    "decode_tv_drop_sweep", "random_seed"):
+                    "decode_tv_drop_sweep", "decode_key_match_study", "random_seed"):
             if key in report:
                 expected_config[key] = report[key]
         expected_manifest = {key: shard[key] for key in ("count", "manifest_questions", "manifest_sha256")}

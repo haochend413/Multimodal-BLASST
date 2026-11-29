@@ -402,6 +402,16 @@ python code/attention_study.py \
   --output "$HOME/blasst-results/vizwiz-lf-600-decode-links.json"
 ```
 
+For the three-arm decode-only pilot with a visual-key-matched random control:
+
+```bash
+python code/attention_study.py \
+  --benchmark vizwiz-lf --manifest "$HOME/blasst-results/vizwiz-lf-600.json" \
+  --decode-key-match-study --sample-count 25 --decode-tokens 128 \
+  --lambda 0.9 --decode-lambda 0.99 --random-seed 7 \
+  --vqa-shards 1 --vqa-shard-index 0
+```
+
 The manifest builder uses all 600 questions and the images and expert answers
 from the [VizWiz-LF release](https://github.com/UT-CS-HCI/lfvqa). Paired runs with
 `--benchmark vizwiz-lf` default to all available questions and a maximum of

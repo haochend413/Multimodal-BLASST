@@ -3,6 +3,7 @@ import json
 import sys
 
 import pytest
+import torch
 
 import attention_study
 from answer_benchmarks import VIZWIZ_LF, rouge_l
@@ -12,6 +13,56 @@ def test_rouge_l_uses_word_order():
     assert rouge_l("The light is red.", ["The light is red."]) == 100
     assert rouge_l("", ["The light is red."]) == 0
     assert rouge_l("RED light", ["light red"]) == 50
+
+
+def test_vizwiz_lf_decode_key_match_runs_three_arms_and_checkpoints(tmp_path, monkeypatch):
+    answer = "There is a red light ahead."
+    image = tmp_path / "image.jpg"
+    image.touch()
+    manifest, output = tmp_path / "manifest.json", tmp_path / "report.json"
+    sample = dict(id="1", image=str(image), text_before="", question="What is shown?",
+                  benchmark=dict(name="VizWiz-LF", question_id=1, question_text="What is shown?",
+                                 reference_answers=[answer]))
+    manifest.write_text(json.dumps(dict(schema="blasst-benchmark-manifest-v1", samples=[sample])))
+    monkeypatch.setattr(sys, "argv", [
+        "attention_study.py", "--benchmark", "vizwiz-lf", "--manifest", str(manifest),
+        "--decode-key-match-study", "--lambda", "0.9", "--decode-lambda", "0.99",
+        "--random-seed", "7", "--vqa-shards", "1", "--vqa-shard-index", "0", "--output", str(output),
+    ])
+    monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
+    visited = []
+
+    def collect(args, *_):
+        assert args.token_gate is None
+        assert args.decode_tokens == 128
+        assert args.question == f"What is shown?\n{VIZWIZ_LF.instruction}"
+        budgets = args.decode_budgets
+        visited.append((args.pipeline_decode_links, budgets.sample_keys if budgets else None))
+        result = dict(answer=answer, generated_tokens=30)
+        if budgets:
+            allowed = torch.tensor([[True, True, True]])
+            columns = torch.tensor([0, 1, 1])
+            selected = torch.tensor([[True, False]])
+            fallback = torch.tensor([False])
+            if budgets.sample_keys:
+                keys, _ = budgets.select_keys(0, allowed, columns, selected, fallback)
+                assert keys.sum() == 1
+            else:
+                budgets.select(0, allowed, columns, selected, fallback)
+            result.update(decode_budgets=budgets,
+                          decode_visual_links=dict(decode_visual_keys=3, decode_visual_keys_bypassed=2))
+        return result
+
+    monkeypatch.setattr(attention_study, "collect", collect)
+    attention_study.main()
+    attention_study.main()
+    report = json.loads(output.read_text())
+    assert visited == [(False, None), (True, False), (True, True)]
+    assert report["decode_key_match_study"]
+    assert report["answer_metric"] == "ROUGE-L F1"
+    assert report["summary"]["decode_binary_random"]["decode_visual_key_drop_pct"] == pytest.approx(200 / 3)
+    assert report["summary"]["decode_binary_random"]["shared_partial_head_steps"] == 1
+    assert report["summary"]["decode_binary_random"]["mean_decode_steps"] == 29
 
 
 @pytest.mark.parametrize("history_study", [False, True])
