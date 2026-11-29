@@ -232,6 +232,8 @@ def _default_output(args, manifest_sha256):
                 if name not in ("output", "answer_protocol", "jl_probe")}
     if not args.decode_key_match_study:
         settings.pop("decode_key_match_study")
+    if not args.combined_only:
+        settings.pop("combined_only")
     if args.decode_start_layer is None:
         settings.pop("decode_start_layer")
     settings["manifest_sha256"] = manifest_sha256
@@ -252,6 +254,8 @@ def _default_output(args, manifest_sha256):
         if args.decode_start_layer is not None:
             parts.append(f"layer{args.decode_start_layer}")
         parts.append(f"seed{args.random_seed}")
+    elif args.combined_only:
+        parts.extend(("combined-mask", f"seed{args.random_seed}"))
     elif args.decode_tv_drop_sweep:
         rates = "_".join(f"{rate:g}" for rate in args.decode_tv_drop_sweep)
         parts.extend(("decode-tv", f"drop{rates[:24]}", f"seed{args.random_seed}"))
@@ -330,6 +334,8 @@ def main() -> None:
                        help="compare BLASST with prefill-only and decode-only binary T→T-guided T→V")
     tv_vv.add_argument("--binary-mask-study", action="store_true",
                        help="compare binary prefill V→V, growing decode T→V, and their combination")
+    parser.add_argument("--combined-only", action="store_true",
+                        help="with --binary-mask-study, compare BLASST, both guided gates, and matched random")
     tv_vv.add_argument("--decode-key-match-study", action="store_true",
                        help="compare standard BLASST, guided decode, and random decode matched by visual key count")
     parser.add_argument("--decode-start-layer", type=int,
@@ -402,6 +408,9 @@ def main() -> None:
     if args.answer_protocol is not VQAV2:
         args.vqa_accuracy = True
     binary_study = args.binary_tv_pipeline or args.binary_tv_phase_study or args.binary_tv_prefill_diagnostics
+    if args.combined_only and (not args.binary_mask_study or args.time_modelopt):
+        parser.error("--combined-only requires --binary-mask-study without --time-modelopt")
+    args.matched_random |= args.combined_only
     if (args.matched_random or args.time_modelopt) and not args.binary_mask_study:
         parser.error("--matched-random and --time-modelopt require --binary-mask-study")
     if args.matched_random and args.time_modelopt:
@@ -780,6 +789,8 @@ def _run_tv_vv_sweep(args, parser, samples):
     diagnostics = getattr(args, "binary_tv_prefill_diagnostics", False)
     binary = getattr(args, "binary_tv_pipeline", False) or phase_study or diagnostics
     decode_key_match = getattr(args, "decode_key_match_study", False)
+    combined_only = getattr(args, "combined_only", False)
+    sample_decode_keys = decode_key_match or combined_only
     mask_study = getattr(args, "binary_mask_study", False) or decode_key_match
     timing = getattr(args, "time_modelopt", False)
     matched_random = getattr(args, "matched_random", False) or decode_key_match
@@ -795,6 +806,8 @@ def _run_tv_vv_sweep(args, parser, samples):
             variants.extend(((name, rate), (f"{name}_random", rate)))
     elif decode_key_match:
         variants.extend((("decode_binary", "decode"), ("decode_binary_random", "decode")))
+    elif combined_only:
+        variants.extend((("combined_binary", "combined"), ("combined_binary_random", "combined")))
     elif mask_study:
         variants.extend((("prefill_binary", "prefill"), ("decode_binary", "decode"),
                          ("combined_binary", "combined")))
@@ -859,10 +872,18 @@ def _run_tv_vv_sweep(args, parser, samples):
             "baseline": "Original BLASST", "prefill_binary": "Binary V→V prefill only",
             "decode_binary": "Growing T→V decode only", "combined_binary": "Binary prefill and decode",
         }
+        if combined_only:
+            report.update(combined_only=True, random_prefill_budget="visual_query_rows",
+                          random_decode_budget="visual_keys")
+            report["variant_labels"] = {
+                "baseline": "Original BLASST", "combined_binary": "Guided prefill and decode",
+                "combined_binary_random": "Matched random prefill and decode",
+            }
         if matched_random:
             report["random_seed"] = args.random_seed
-            report["variant_labels"].update({name: f"Matched random ({phase})"
-                                             for name, phase in variants if name.endswith("_random")})
+            if not combined_only:
+                report["variant_labels"].update({name: f"Matched random ({phase})"
+                                                 for name, phase in variants if name.endswith("_random")})
         if timing:
             from importlib.metadata import version
 
@@ -967,9 +988,14 @@ def _run_tv_vv_sweep(args, parser, samples):
                     guided = guided_traces[name.removesuffix("_random")]
                     rng = case_rng(args.random_seed, index, name)
                     if prefill:
-                        run.gate_replay = random_prefill_gate(guided["visual_positions"], guided["prefill_gate"], rng)
+                        positions, gate = guided["visual_positions"], guided["prefill_gate"]
+                        if combined_only:
+                            run.gate_replay = {layer: rng.sample(positions, len(rows))
+                                               for layer, rows in gate.items()}
+                        else:
+                            run.gate_replay = random_prefill_gate(positions, gate, rng)
                     if decode:
-                        run.decode_budgets = DecodeBudgets(rng, guided["decode_budgets"], sample_keys=decode_key_match)
+                        run.decode_budgets = DecodeBudgets(rng, guided["decode_budgets"], sample_keys=sample_decode_keys)
             for phase in region_phases:
                 setattr(run, f"{phase}_region_max", threshold is not None)
             if sample:
@@ -995,7 +1021,7 @@ def _run_tv_vv_sweep(args, parser, samples):
                         for layer, dropped in run.gate_replay.items()
                     )
                 if name.endswith("_random") and run.decode_budgets is not None:
-                    if decode_key_match:
+                    if sample_decode_keys:
                         trace.update(run.decode_budgets.shared_key_counts)
                         trace["random_decode_visual_keys_reassigned"] = run.decode_budgets.keys_reassigned
                     else:
@@ -1073,6 +1099,8 @@ def _run_tv_vv_sweep(args, parser, samples):
                 policy = "visual-query gates"
             if decode_key_match:
                 policy = "guided and key-matched random decode"
+            elif combined_only:
+                policy = "BLASST, guided combined, and matched random combined"
             elif mask_study:
                 policy = "binary prefill and decode gates"
             if prefill_drop_rates:

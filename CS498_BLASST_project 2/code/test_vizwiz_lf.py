@@ -15,7 +15,8 @@ def test_rouge_l_uses_word_order():
     assert rouge_l("RED light", ["light red"]) == 50
 
 
-def test_vizwiz_lf_decode_key_match_runs_three_arms_and_checkpoints(tmp_path, monkeypatch):
+@pytest.mark.parametrize("combined", [False, True])
+def test_vizwiz_lf_matched_random_runs_three_arms_and_checkpoints(tmp_path, monkeypatch, combined):
     answer = "There is a red light ahead."
     image = tmp_path / "image.jpg"
     image.touch()
@@ -24,23 +25,30 @@ def test_vizwiz_lf_decode_key_match_runs_three_arms_and_checkpoints(tmp_path, mo
                   benchmark=dict(name="VizWiz-LF", question_id=1, question_text="What is shown?",
                                  reference_answers=[answer]))
     manifest.write_text(json.dumps(dict(schema="blasst-benchmark-manifest-v1", samples=[sample])))
+    mode = (["--binary-mask-study", "--combined-only"] if combined
+            else ["--decode-key-match-study", "--decode-start-layer", "14"])
     monkeypatch.setattr(sys, "argv", [
         "attention_study.py", "--benchmark", "vizwiz-lf", "--manifest", str(manifest),
-        "--decode-key-match-study", "--lambda", "0.9", "--decode-lambda", "0.99",
-        "--decode-start-layer", "14",
+        *mode, "--lambda", "0.9", "--decode-lambda", "0.3",
         "--random-seed", "7", "--vqa-shards", "1", "--vqa-shard-index", "0", "--output", str(output),
     ])
     monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
     visited = []
 
     def collect(args, *_):
-        assert args.token_gate is None
-        assert args.decode_start_layer == 14
+        assert (args.lam, args.decode_lambda) == (0.9, 0.3)
+        assert args.decode_start_layer == (None if combined else 14)
         assert args.decode_tokens == 128
         assert args.question == f"What is shown?\n{VIZWIZ_LF.instruction}"
         budgets = args.decode_budgets
-        visited.append((args.pipeline_decode_links, budgets.sample_keys if budgets else None))
+        visited.append((args.token_gate, args.pipeline_decode_links, budgets.sample_keys if budgets else None))
         result = dict(answer=answer, generated_tokens=30)
+        if args.token_gate:
+            if args.gate_replay is not None:
+                assert args.gate_replay.keys() == {1}
+                assert len(set(args.gate_replay[1])) == 1
+                assert set(args.gate_replay[1]) <= {1, 2, 3}
+            result.update(visual_positions=[1, 2, 3], prefill_gate={1: [1]})
         if budgets:
             allowed = torch.tensor([[True, True, True]])
             columns = torch.tensor([0, 1, 1])
@@ -59,13 +67,21 @@ def test_vizwiz_lf_decode_key_match_runs_three_arms_and_checkpoints(tmp_path, mo
     attention_study.main()
     attention_study.main()
     report = json.loads(output.read_text())
-    assert visited == [(False, None), (True, False), (True, True)]
-    assert report["decode_key_match_study"]
-    assert report["decode_start_layer"] == 14
+    gate = "vv" if combined else None
+    assert visited == [(None, False, None), (gate, True, False), (gate, True, True)]
+    random_arm = "combined_binary_random" if combined else "decode_binary_random"
+    if combined:
+        assert report["combined_only"]
+        assert report["random_prefill_budget"] == "visual_query_rows"
+        assert report["random_decode_budget"] == "visual_keys"
+        assert set(report["summary"]) == {"baseline", "combined_binary", random_arm}
+    else:
+        assert report["decode_key_match_study"]
+        assert report["decode_start_layer"] == 14
     assert report["answer_metric"] == "ROUGE-L F1"
-    assert report["summary"]["decode_binary_random"]["decode_visual_key_drop_pct"] == pytest.approx(200 / 3)
-    assert report["summary"]["decode_binary_random"]["shared_partial_head_steps"] == 1
-    assert report["summary"]["decode_binary_random"]["mean_decode_steps"] == 29
+    assert report["summary"][random_arm]["decode_visual_key_drop_pct"] == pytest.approx(200 / 3)
+    assert report["summary"][random_arm]["shared_partial_head_steps"] == 1
+    assert report["summary"][random_arm]["mean_decode_steps"] == 29
 
 
 @pytest.mark.parametrize("history_study", [False, True])
