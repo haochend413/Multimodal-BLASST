@@ -324,6 +324,7 @@ Other comparisons are available:
 
 ```bash
 python code/run_image_benchmarks.py MMBench --limit 100 --comparison row-matched
+python code/run_image_benchmarks.py MMBench --limit 100 --comparison any-vote
 python code/run_image_benchmarks.py MMBench --limit 100 --comparison full-vv
 python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst-tiles --tile-size 32
 ```
@@ -331,6 +332,9 @@ python code/run_image_benchmarks.py MMBench --limit 100 --comparison post-blasst
 - `row-matched` uses ordinary causal prefill. Random shuffles the visual
   rows and drops the same number as guided in each prompt and layer.
   The report gives the realized V→V QK pair counts for both arms.
+- `any-vote` keeps visual query rows that received at least one T→V vote
+  in the previous layer. Random matches the resulting row count per prompt
+  and layer. Omit `--drop-percent` so the votes determine the drop rate.
 - `full-vv` gives each kept visual query access to every visual key,
   bidirectionally, from the configured start layer. The V→V scores bypass
   the score cutoff. The baseline uses the same full V→V attention without

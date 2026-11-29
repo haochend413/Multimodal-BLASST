@@ -71,8 +71,8 @@ class PrefillRun:
             if self.arm == "random" and self.comparison != "post-blasst-tiles":
                 guided_rows, guided_pairs = self.guided_layers[row["layer"]]
                 dropped = row["dropped_token_positions"]
-                if (len(dropped) != len(guided_rows)
-                        or (self.comparison != "row-matched" and row["vv_pairs_bypassed"] != guided_pairs)):
+                pair_matched = self.comparison in ("pair-matched", "full-vv")
+                if len(dropped) != len(guided_rows) or (pair_matched and row["vv_pairs_bypassed"] != guided_pairs):
                     raise RuntimeError(f"Unmatched random budget at visual prompt {self.counts['visual_prompts']}, "
                                        f"layer {row['layer']}")
                 if guided_rows:
@@ -138,7 +138,13 @@ class PrefillRun:
                 )
             elif self.comparison == "full-vv":
                 drop_seed += ":full-vv-random"
-        token_drop_percent = 0 if self.arm == "baseline" or tile_pruning is not None else self.args.drop_percent
+            elif self.comparison == "any-vote":
+                positions = visual.nonzero().flatten().tolist()
+                replay = {layer: Random(f"{drop_seed}:{layer}:any-vote").sample(positions, len(dropped))
+                          for layer, (dropped, _) in self.guided_layers.items()}
+        token_drop_percent = self.args.drop_percent
+        if self.arm == "baseline" or tile_pruning is not None:
+            token_drop_percent = 0
         self.policy = TVGuidedVV(
             visual, self.tile_size, None, token_gate="vv", start_layer=self.args.start_layer,
             token_drop_percent=token_drop_percent, full_vv=self.comparison == "full-vv", tile_pruning=tile_pruning,
@@ -186,12 +192,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmarks", nargs="*", metavar="BENCHMARK", help="default: all nine benchmarks")
     parser.add_argument("--model", default="Qwen/Qwen2.5-VL-7B-Instruct")
-    parser.add_argument("--drop-percent", type=float, default=85)
+    parser.add_argument("--drop-percent", type=float, help="fixed visual drop percentage (default: 85)")
     parser.add_argument("--start-layer", type=int, default=8)
     parser.add_argument("--prefill-lambda", type=float, default=.9)
     parser.add_argument("--decode-lambda", type=float, default=.1)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--comparison", choices=("pair-matched", "row-matched", "full-vv", "post-blasst-tiles"),
+    parser.add_argument("--comparison", choices=("pair-matched", "row-matched", "any-vote", "full-vv", "post-blasst-tiles"),
                         default="pair-matched", help="guided versus random V→V comparison")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
                         help="square prefill tile size for post-blasst-tiles (default: 32)")
@@ -203,9 +209,15 @@ def main():
         parser.error(f"unknown benchmark(s): {', '.join(sorted(unknown))}. Choose from {', '.join(BENCHMARKS)}")
     if args.limit is not None and (args.limit < 1 or "MME" in benchmarks):
         parser.error("--limit must be positive and requires a selection without MME, whose scoring uses complete pairs")
-    if (args.start_layer < 1 or not 0 < args.drop_percent < 100
-            or not all(0 < lam <= 1 for lam in (args.prefill_lambda, args.decode_lambda))):
-        parser.error("use a positive start layer, drop percentage in (0, 100), and lambdas in (0, 1]")
+    if args.start_layer < 1 or not all(0 < lam <= 1 for lam in (args.prefill_lambda, args.decode_lambda)):
+        parser.error("use a positive start layer and lambdas in (0, 1]")
+    if args.comparison == "any-vote":
+        if args.drop_percent is not None:
+            parser.error("--comparison any-vote derives the drop count from votes; omit --drop-percent")
+    elif args.drop_percent is None:
+        args.drop_percent = 85.
+    elif not 0 < args.drop_percent < 100:
+        parser.error("--drop-percent must be in (0, 100)")
     if args.tile_size is not None and args.comparison != "post-blasst-tiles":
         parser.error("--tile-size requires --comparison post-blasst-tiles")
     args.tile_size = args.tile_size or (32 if args.comparison == "post-blasst-tiles" else ba.TILE)
@@ -245,6 +257,7 @@ def main():
     settings["random_control"] = {
         "pair-matched": "matched_rows_and_causal_vv_pairs",
         "row-matched": "matched_rows_only",
+        "any-vote": "matched_rows_with_any_vote",
         "full-vv": "matched_rows_with_full_vv",
         "post-blasst-tiles": "matched_post_blasst_vv_tiles",
     }[args.comparison]
@@ -288,7 +301,11 @@ def main():
             print(f"Guided and random each masked {counts['post_blasst_vv_tiles_dropped']:,} of "
                   f"{counts['post_blasst_vv_candidates']:,} eligible surviving V→V tiles after scoring.")
         else:
-            if args.comparison == "row-matched":
+            if args.comparison == "any-vote":
+                rate = counts["dropped_rows"] / counts["gateable_rows"] if counts["gateable_rows"] else 0.
+                print(f"Any-vote gate dropped {counts['dropped_rows']:,} of "
+                      f"{counts['gateable_rows']:,} eligible rows ({rate:.2%}).")
+            if args.comparison in ("row-matched", "any-vote"):
                 guided_pairs = results["guided"]["counts"]["vv_pairs_bypassed"]
                 print(f"Random matched {counts['dropped_rows']:,} dropped rows. Causal V→V pairs bypassed: "
                       f"guided {guided_pairs:,}, random {counts['vv_pairs_bypassed']:,}.")

@@ -81,6 +81,40 @@ def test_image_benchmark_random_matches_requested_budget_per_prompt_and_layer(mo
                 assert random_row["vv_pairs_bypassed"] == visual_rows * len(random_row["dropped_token_positions"])
 
 
+def test_image_benchmark_any_vote_uses_previous_layer_and_matches_variable_rows(monkeypatch):
+    ba = study.ba
+    monkeypatch.setitem(ba.STATE, "tv_guided_vv", None)
+    monkeypatch.setitem(ba.STATE, "ln_lam", math.log(.9))
+    monkeypatch.setitem(ba.STATE, "collect_stats", False)
+    args = Namespace(comparison="any-vote", start_layer=2, drop_percent=None, seed=7)
+    model = Namespace(config=Namespace(image_token_id=99, video_token_id=100,
+                                       text_config=Namespace(num_hidden_layers=4)))
+    ids = torch.tensor([[1, 99, 99, 99, 99, 2]])
+    q = torch.ones(1, 1, 6, 1)
+    reference = {}
+    for arm in ("baseline", "guided", "random"):
+        run = PrefillRun(args, arm, reference)
+        run.before_forward(model, (), {"input_ids": ids})
+        for layer, voted in enumerate(([1], [1, 3], [2], [1, 2, 3, 4])):
+            k = torch.zeros_like(q)
+            k[..., voted, :] = 2
+            ba.blasst_attention_forward(Namespace(layer_idx=layer), q, k, q, None)
+        drops = [row["dropped_token_positions"] for row in run.policy.layers]
+        if arm == "guided":
+            assert drops == [[], [], [2, 4], [1, 3, 4]]
+        if arm == "random":
+            assert [len(rows) for rows in drops] == [0, 0, 2, 3]
+            for layer in (2, 3):
+                expected = Random(f"{run.policy.drop_seed}:{layer}:any-vote").sample(
+                    [1, 2, 3, 4], len(drops[layer])
+                )
+                assert drops[layer] == sorted(expected)
+        run.finish_prompt()
+        assert run.counts["gateable_rows"] == 8
+        assert run.counts["dropped_rows"] == (0 if arm == "baseline" else 5)
+    assert not reference
+
+
 def test_image_benchmark_post_blasst_uses_shared_survivors_and_matches_whole_tiles(monkeypatch):
     ba = study.ba
     monkeypatch.setitem(ba.STATE, "tv_guided_vv", None)

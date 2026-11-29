@@ -213,7 +213,7 @@ class TVLayer:
                 record["vt_pairs_bypassed"] = (
                     int(policy.text_prefix[self.token_drops].sum()) if policy.token_gate == "whole" else 0
                 )
-            if policy.token_drop_percent is not None:
+            if policy.token_drop_percent is not None or policy.token_gate is not None:
                 record["visual_query_tokens_gateable"] = visual_tokens if self.can_gate_tokens else 0
             if policy.random_drop:
                 policy.previous = record
