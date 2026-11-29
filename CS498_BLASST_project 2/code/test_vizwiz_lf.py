@@ -27,6 +27,7 @@ def test_vizwiz_lf_decode_key_match_runs_three_arms_and_checkpoints(tmp_path, mo
     monkeypatch.setattr(sys, "argv", [
         "attention_study.py", "--benchmark", "vizwiz-lf", "--manifest", str(manifest),
         "--decode-key-match-study", "--lambda", "0.9", "--decode-lambda", "0.99",
+        "--decode-start-layer", "14",
         "--random-seed", "7", "--vqa-shards", "1", "--vqa-shard-index", "0", "--output", str(output),
     ])
     monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
@@ -34,6 +35,7 @@ def test_vizwiz_lf_decode_key_match_runs_three_arms_and_checkpoints(tmp_path, mo
 
     def collect(args, *_):
         assert args.token_gate is None
+        assert args.decode_start_layer == 14
         assert args.decode_tokens == 128
         assert args.question == f"What is shown?\n{VIZWIZ_LF.instruction}"
         budgets = args.decode_budgets
@@ -59,6 +61,7 @@ def test_vizwiz_lf_decode_key_match_runs_three_arms_and_checkpoints(tmp_path, mo
     report = json.loads(output.read_text())
     assert visited == [(False, None), (True, False), (True, True)]
     assert report["decode_key_match_study"]
+    assert report["decode_start_layer"] == 14
     assert report["answer_metric"] == "ROUGE-L F1"
     assert report["summary"]["decode_binary_random"]["decode_visual_key_drop_pct"] == pytest.approx(200 / 3)
     assert report["summary"]["decode_binary_random"]["shared_partial_head_steps"] == 1

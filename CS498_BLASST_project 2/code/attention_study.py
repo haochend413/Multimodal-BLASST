@@ -232,6 +232,8 @@ def _default_output(args, manifest_sha256):
                 if name not in ("output", "answer_protocol", "jl_probe")}
     if not args.decode_key_match_study:
         settings.pop("decode_key_match_study")
+    if args.decode_start_layer is None:
+        settings.pop("decode_start_layer")
     settings["manifest_sha256"] = manifest_sha256
     encoded = json.dumps(settings, sort_keys=True, default=str).encode()
     fingerprint = hashlib.sha256(encoded).hexdigest()[:12]
@@ -246,7 +248,10 @@ def _default_output(args, manifest_sha256):
         parts.extend(("prefill-vv", f"keep{args.tv_vv_token_percent:g}",
                       f"layer{args.prefill_vv_start_layer or 1}"))
     elif args.decode_key_match_study:
-        parts.extend(("decode-key-match", f"seed{args.random_seed}"))
+        parts.append("decode-key-match")
+        if args.decode_start_layer is not None:
+            parts.append(f"layer{args.decode_start_layer}")
+        parts.append(f"seed{args.random_seed}")
     elif args.decode_tv_drop_sweep:
         rates = "_".join(f"{rate:g}" for rate in args.decode_tv_drop_sweep)
         parts.extend(("decode-tv", f"drop{rates[:24]}", f"seed{args.random_seed}"))
@@ -327,6 +332,8 @@ def main() -> None:
                        help="compare binary prefill V→V, growing decode T→V, and their combination")
     tv_vv.add_argument("--decode-key-match-study", action="store_true",
                        help="compare standard BLASST, guided decode, and random decode matched by visual key count")
+    parser.add_argument("--decode-start-layer", type=int,
+                        help="first zero-based layer for --decode-key-match-study (default: 0)")
     tv_vv.add_argument("--binary-tv-prefill-diagnostics", action="store_true",
                        help="compare linked and all-candidate staged T→V prefill")
     parser.add_argument("--matched-random", action="store_true",
@@ -384,6 +391,11 @@ def main() -> None:
     parser.add_argument("--sample-count", type=int,
                         help="number of manifest cases to test, before splitting into shards")
     args = parser.parse_args()
+    if args.decode_start_layer is not None:
+        if not args.decode_key_match_study:
+            parser.error("--decode-start-layer requires --decode-key-match-study")
+        if args.decode_start_layer < 0:
+            parser.error("--decode-start-layer must be nonnegative")
     args.answer_protocol = ANSWER_BENCHMARKS[args.benchmark]
     if args.decode_tokens is None:
         args.decode_tokens = args.answer_protocol.decode_tokens
@@ -836,6 +848,8 @@ def _run_tv_vv_sweep(args, parser, samples):
     elif decode_key_match:
         report.update(decode_key_match_study=True, random_seed=args.random_seed,
                       image_max_pixels=args.image_max_pixels, max_prompt_tokens=args.max_tokens)
+        if getattr(args, "decode_start_layer", None) is not None:
+            report["decode_start_layer"] = args.decode_start_layer
         report["variant_labels"] = {"baseline": "Original BLASST", "decode_binary": "Guided decode",
                                     "decode_binary_random": "Key-matched random decode"}
     elif mask_study:
@@ -1216,6 +1230,7 @@ def _attach_study(args, recorder):
             ba.STATE["decode_visual_links"] = DecodeVisualLinks(
                 recorder.visual, ba.TILE, extend_history=True, budgets=args.decode_budgets,
                 collect_counts=not args.time_modelopt,
+                first_decode_layer=getattr(args, "decode_start_layer", None) or 0,
             )
         return None
     if getattr(args, "binary_tv_pipeline", False):
@@ -1373,6 +1388,9 @@ def _collect(args, parser, benchmark, sample_id, score_stream: BinaryIO | None) 
             parser.error(f"Prompt has {length} tokens, exceeds --max-tokens; reduce --frames or --image-max-pixels")
         model = _load_model(args.model)
         config = model.config.text_config
+        decode_start_layer = getattr(args, "decode_start_layer", None)
+        if decode_start_layer is not None and decode_start_layer >= config.num_hidden_layers:
+            parser.error("--decode-start-layer is outside the language model")
         start_layer = getattr(args, "prefill_vv_start_layer", None)
         if start_layer is not None and start_layer >= config.num_hidden_layers:
             parser.error("--prefill-vv-start-layer is outside the language model")

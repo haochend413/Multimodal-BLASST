@@ -100,6 +100,37 @@ def test_key_matched_decode_computes_only_selected_visual_dot_products(monkeypat
     assert budget.keys_reassigned == int(((visual_weights[1] > 0) & (visual_weights[0] == 0)).sum())
 
 
+def test_decode_start_layer_keeps_early_decode_and_all_prefill_on_blasst(monkeypatch):
+    monkeypatch.setattr(ba, "TILE", 2)
+    monkeypatch.setitem(ba.STATE, "collect_stats", False)
+    monkeypatch.setitem(ba.STATE, "ln_lam", math.log(.9))
+    monkeypatch.setitem(ba.STATE, "decode_override", False)
+    monkeypatch.setitem(ba.STATE, "decode_enabled", True)
+    monkeypatch.setitem(ba.STATE, "decode_visual_links", None)
+    visual = torch.tensor([False, False, True, True, True, True, False, False])
+    q = torch.tensor([1., 0.]).view(1, 1, 1, 2).expand(1, 1, 8, 2)
+    k = torch.tensor([[[[2., 0.], [2., 0.], [6., 12.], [6., 12.],
+                        [0., 3.], [0., 3.], [2., 10.], [2., 10.]]]])
+    decode_q = torch.tensor([[[[0., 1.]]]])
+    cache = torch.cat((k, k.new_zeros(1, 1, 1, 2)), dim=2)
+    early = SimpleNamespace(layer_idx=0)
+    late = SimpleNamespace(layer_idx=1)
+    baseline_prefill, _ = ba.blasst_attention_forward(early, q, k, k, None, scaling=1.)
+    baseline_decode, _ = ba.blasst_attention_forward(early, decode_q, cache, cache, None, scaling=1.)
+
+    policy = DecodeVisualLinks(visual, 2, extend_history=True, budgets=DecodeBudgets(), first_decode_layer=1)
+    monkeypatch.setitem(ba.STATE, "decode_visual_links", policy)
+    for layer in (early, late):
+        prefill, _ = ba.blasst_attention_forward(layer, q, k, k, None, scaling=1.)
+        torch.testing.assert_close(prefill, baseline_prefill, atol=0, rtol=0)
+    early_decode, _ = ba.blasst_attention_forward(early, decode_q, cache, cache, None, scaling=1.)
+    torch.testing.assert_close(early_decode, baseline_decode, atol=0, rtol=0)
+    assert policy.counts["decode_head_steps"] == 0
+    ba.blasst_attention_forward(late, decode_q, cache, cache, None, scaling=1.)
+    assert set(policy.layers) == set(policy.budgets.steps) == {1}
+    assert policy.counts["decode_visual_keys_bypassed"] == 2
+
+
 def test_mixed_key_tile_requires_visual_score_to_pass(monkeypatch):
     monkeypatch.setattr(ba, "TILE", 2)
     policy = DecodeVisualLinks(torch.tensor([False, True, False, False]), 2)

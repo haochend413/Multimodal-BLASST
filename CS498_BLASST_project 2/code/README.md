@@ -412,6 +412,12 @@ python code/attention_study.py \
   --vqa-shards 1 --vqa-shard-index 0
 ```
 
+Add `--decode-start-layer 14` to apply the guided and key-matched random
+policies only in the second half of Qwen2.5-VL-7B's language layers.
+Earlier decode layers and all prefill layers use standard BLASST. The
+reported visual QK drop percentage covers the layers where the decode
+gate runs. Compare guided against random at each start layer.
+
 The manifest builder uses all 600 questions and the images and expert answers
 from the [VizWiz-LF release](https://github.com/UT-CS-HCI/lfvqa). Paired runs with
 `--benchmark vizwiz-lf` default to all available questions and a maximum of

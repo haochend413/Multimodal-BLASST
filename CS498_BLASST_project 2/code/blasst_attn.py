@@ -273,6 +273,8 @@ def blasst_attention_forward(
             return output, None
         binary.start(layer_idx, Hq, Skv, query.device)
     links = STATE["decode_visual_links"]
+    if links is not None and 0 <= layer_idx < links.first_decode_layer:
+        links = None
     if links is not None:
         if B != 1 or layer_idx < 0:
             raise ValueError("Decode visual links require one prompt and indexed layers")

@@ -19,10 +19,11 @@ class DecodeVisualLinks:
     """Own per-prompt boolean masks indexed by layer, head, position, and visual tile."""
 
     def __init__(self, visual, tile_size, *, extend_history=False, budgets=None, collect_counts=True,
-                 drop_percent=None, random_drop=False, drop_seed=""):
+                 drop_percent=None, random_drop=False, drop_seed="", first_decode_layer=0):
         self.visual = visual.bool().cpu()
         self.tile_size = tile_size
         self.extend_history = extend_history
+        self.first_decode_layer = first_decode_layer
         self.budgets = budgets
         self.collect_counts = collect_counts
         self.random_drop = random_drop
