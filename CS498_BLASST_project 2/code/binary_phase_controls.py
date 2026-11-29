@@ -37,36 +37,49 @@ def random_prefill_gate(visual_positions, guided, rng):
 
 
 class DecodeBudgets:
-    """Record or replay budgets by layer, decode step, head, and visual tile width."""
+    """Record visual choices and replay either tile-width budgets or key counts."""
 
-    def __init__(self, rng=None, source=None):
+    def __init__(self, rng=None, source=None, *, sample_keys=False):
         self.steps = defaultdict(list)
         self.source = source
         self.rng = rng
+        self.sample_keys = sample_keys
         self.tail_head_steps = 0
         self.tiles_reassigned = 0
+        self.keys_reassigned = 0
 
-    def select(self, layer, allowed, columns, selected, fallback):
+    @staticmethod
+    def _widths(allowed, columns, selected):
         widths = torch.zeros_like(selected, dtype=torch.long)
         widths.scatter_add_(1, columns.expand_as(allowed), allowed.long())
-        widths = widths.cpu().tolist()
-        steps = self.steps[layer]
-        if self.source is None:
-            chosen = (selected | fallback[:, None]).cpu().tolist()
-            steps.append((widths, chosen, fallback.cpu().tolist()))
-            return selected, fallback
+        return widths.cpu().tolist()
 
+    def _replay(self, layer, widths):
+        steps = self.steps[layer]
         reference = self.source.steps[layer]
         if not reference:
             # Guided generation stopped at its first token. There is no matched decode budget.
             self.tail_head_steps += len(widths)
-            return torch.ones_like(selected), torch.ones_like(fallback)
-        if len(steps) >= len(reference):
+            return None
+        shared_step = len(steps) < len(reference)
+        if not shared_step:
             self.tail_head_steps += len(widths)
         prior_widths, chosen, prior_fallback = reference[min(len(steps), len(reference) - 1)]
-        steps.append(None)
         if widths != prior_widths:
             raise ValueError("Random decode control requires the same visible visual tile geometry")
+        steps.append(None)
+        return chosen, prior_fallback, shared_step
+
+    def select(self, layer, allowed, columns, selected, fallback):
+        widths = self._widths(allowed, columns, selected)
+        if self.source is None:
+            chosen = (selected | fallback[:, None]).cpu().tolist()
+            self.steps[layer].append((widths, chosen, fallback.cpu().tolist()))
+            return selected, fallback
+        reference = self._replay(layer, widths)
+        if reference is None:
+            return torch.ones_like(selected), torch.ones_like(fallback)
+        chosen, prior_fallback, _ = reference
         randomized = torch.zeros_like(selected, device="cpu")
         for h, (row, keep) in enumerate(zip(widths, chosen)):
             groups = defaultdict(list)
@@ -78,6 +91,22 @@ class DecodeBudgets:
                 randomized[h, sampled] = True
                 self.tiles_reassigned += sum(not keep[i] for i in sampled)
         return randomized.to(selected.device), torch.tensor(prior_fallback, device=fallback.device)
+
+    def select_keys(self, layer, allowed, columns, selected, fallback):
+        reference = self._replay(layer, self._widths(allowed, columns, selected))
+        if reference is None:
+            return allowed, torch.ones_like(fallback)
+        chosen, prior_fallback, shared_step = reference
+        guided = allowed & torch.tensor(chosen, device=allowed.device)[:, columns]
+        keep = guided.sum(-1, keepdim=True)
+        generator = torch.Generator(device=allowed.device).manual_seed(self.rng.getrandbits(63))
+        lottery = torch.rand(allowed.shape, dtype=torch.float64, device=allowed.device, generator=generator)
+        order = lottery.masked_fill(~allowed, -1.).argsort(dim=-1, descending=True)
+        in_budget = torch.arange(allowed.shape[-1], device=allowed.device) < keep
+        randomized = torch.zeros_like(allowed).scatter_(1, order, in_budget)
+        if shared_step:
+            self.keys_reassigned += int((randomized & ~guided).sum())
+        return randomized, torch.tensor(prior_fallback, device=fallback.device)
 
 
 def case_rng(seed, index, variant):

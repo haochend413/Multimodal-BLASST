@@ -167,7 +167,7 @@ class DecodeRun(PrefillRun):
         if arm != "baseline":
             self.counts.update(dict.fromkeys((*DECODE_LINK_COUNTS, *DECODE_HISTORY_COUNTS), 0))
         if arm == "random":
-            self.counts.update(decode_tiles_reassigned=0, random_only_head_steps=0, guided_only_head_steps=0)
+            self.counts.update(decode_visual_keys_reassigned=0, random_only_head_steps=0, guided_only_head_steps=0)
 
     def start_visual_prompt(self, visual, prompt_number, drop_seed):
         if self.arm == "baseline":
@@ -178,7 +178,7 @@ class DecodeRun(PrefillRun):
             if guided_key != self.prompt_key:
                 raise RuntimeError(f"Random arm did not receive the same visual prompt {prompt_number} as guided")
             budgets.steps.update({int(layer): steps for layer, steps in json.loads(zlib.decompress(packed)).items()})
-            budgets = DecodeBudgets(Random(f"{drop_seed}:decode"), budgets)
+            budgets = DecodeBudgets(Random(f"{drop_seed}:decode"), budgets, sample_keys=True)
         self.policy = DecodeVisualLinks(visual, self.tile_size, extend_history=True, budgets=budgets)
         ba.STATE["decode_visual_links"] = self.policy
 
@@ -194,7 +194,7 @@ class DecodeRun(PrefillRun):
             packed = zlib.compress(json.dumps(budgets.steps, separators=(",", ":")).encode())
             self.reference_masks[self.counts["visual_prompts"]] = self.prompt_key, packed
         else:
-            self.counts["decode_tiles_reassigned"] += budgets.tiles_reassigned
+            self.counts["decode_visual_keys_reassigned"] += budgets.keys_reassigned
             self.counts["random_only_head_steps"] += budgets.tail_head_steps
             self.counts["guided_only_head_steps"] += sum(
                 max(len(steps) - len(budgets.steps[layer]), 0) * len(steps[0][0])
@@ -330,7 +330,7 @@ def main():
         "any-vote": "matched_rows_with_any_vote",
         "full-vv": "matched_rows_with_full_vv",
         "post-blasst-tiles": "matched_post_blasst_vv_tiles",
-        "decode-only": "matched_decode_visual_tile_widths",
+        "decode-only": "matched_decode_visual_key_counts",
     }[args.comparison]
     result = dict(settings=settings, lmms_eval_version=version("lmms_eval"),
                   transformers_version=version("transformers"), requested_benchmarks=benchmarks, benchmarks={})
@@ -368,7 +368,7 @@ def main():
         if decode_only:
             print(f"Decode T→V QK keys bypassed: guided {results['guided']['counts']['decode_visual_keys_bypassed']:,}, "
                   f"random {counts['decode_visual_keys_bypassed']:,}. "
-                  f"Random reassigned {counts['decode_tiles_reassigned']:,} tiles.")
+                  f"Random reassigned {counts['decode_visual_keys_reassigned']:,} visual keys on shared steps.")
             print(f"Unshared head-steps after EOS: guided {counts['guided_only_head_steps']:,}, "
                   f"random {counts['random_only_head_steps']:,}.")
         elif args.comparison == "post-blasst-tiles":

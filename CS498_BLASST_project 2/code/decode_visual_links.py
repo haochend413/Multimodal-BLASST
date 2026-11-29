@@ -133,9 +133,12 @@ class DecodeVisualLinks:
         if self.drop_counts is None:
             fallback = ~usable.any(-1)
             selected = (links & usable.unsqueeze(-1)).any(dim=1)
-            if self.budgets is not None:
-                selected, fallback = self.budgets.select(layer, visual_allowed, visual_columns, selected, fallback)
-            compute = visual_allowed & (selected[:, visual_columns] | fallback[:, None])
+            if self.budgets is not None and self.budgets.sample_keys:
+                compute, fallback = self.budgets.select_keys(layer, visual_allowed, visual_columns, selected, fallback)
+            else:
+                if self.budgets is not None:
+                    selected, fallback = self.budgets.select(layer, visual_allowed, visual_columns, selected, fallback)
+                compute = visual_allowed & (selected[:, visual_columns] | fallback[:, None])
         else:
             # Falling back to all visual keys would exceed the sweep's budget.
             fallback = torch.zeros(heads, dtype=torch.bool, device=device)

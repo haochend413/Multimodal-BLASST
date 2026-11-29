@@ -215,6 +215,28 @@ def test_post_blasst_tiles_protects_a_key_if_blasst_skips_the_diagonal():
     assert masked[2:4].sum() == 1 and masked[4]
 
 
+def test_random_decode_key_sampling_can_change_choices_across_distinct_tile_widths():
+    allowed = torch.tensor([[True] * 6, [True, False, True, True, True, True]])
+    columns = torch.tensor([0, 1, 1, 2, 2, 2])
+    selected = torch.tensor([[False, True, False], [False, False, False]])
+    fallback = torch.tensor([False, True])
+    guided_keys = allowed & (selected[:, columns] | fallback[:, None])
+    source = DecodeBudgets()
+    source.select(0, allowed, columns, selected, fallback)
+
+    random = DecodeBudgets(Random(7), source, sample_keys=True)
+    keys, used_fallback = random.select_keys(0, allowed, columns, selected, fallback)
+    assert torch.equal(keys.sum(-1), guided_keys.sum(-1))
+    assert (keys <= allowed).all()
+    assert torch.equal(used_fallback, fallback)
+    assert random.keys_reassigned == int((keys & ~guided_keys).sum()) > 0
+    assert torch.equal(keys[1], guided_keys[1])
+    tail_keys, _ = random.select_keys(0, allowed, columns, selected, fallback)
+    assert torch.equal(tail_keys.sum(-1), guided_keys.sum(-1))
+    assert random.tail_head_steps == 2
+    assert random.keys_reassigned == int((keys & ~guided_keys).sum())
+
+
 def test_random_decode_preserves_tiles_pairs_and_fallback_and_reports_extra_steps():
     reference = DecodeBudgets()
     allowed = torch.ones((2, 5), dtype=torch.bool)
