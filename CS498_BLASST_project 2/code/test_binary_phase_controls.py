@@ -274,8 +274,12 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
         assert "triton_prefill_qk_tiles_bypassed" not in results["guided_torch"]["counts"]
 
 
-@pytest.mark.parametrize("latency_only", [False, True])
-def test_suite_latency_generations_do_not_change_scored_prompt_counts(monkeypatch, tmp_path, latency_only):
+@pytest.mark.parametrize("latency_only,selected_baseline", [
+    (False, "modelopt"), (True, "modelopt-triton"), (False, "modelopt-triton"),
+])
+def test_suite_latency_generations_do_not_change_scored_prompt_counts(
+    monkeypatch, tmp_path, latency_only, selected_baseline,
+):
     import run_image_benchmarks as suite
 
     ba = study.ba
@@ -283,6 +287,13 @@ def test_suite_latency_generations_do_not_change_scored_prompt_counts(monkeypatc
     for key in ("ln_lam", "decode_override", "decode_lam", "decode_enabled"):
         monkeypatch.setitem(ba.STATE, key, ba.STATE[key])
     calls = []
+    scored_with_fused = []
+
+    def fused_hook(**kwargs):
+        scored_with_fused.append(kwargs["phase"])
+        return kwargs["query"].transpose(1, 2)
+
+    monkeypatch.setattr(suite, "modelopt_triton_attention", lambda *_: fused_hook)
 
     class Model(torch.nn.Module):
         config = Namespace(image_token_id=99, video_token_id=100, text_config=Namespace(num_hidden_layers=1))
@@ -300,8 +311,6 @@ def test_suite_latency_generations_do_not_change_scored_prompt_counts(monkeypatc
     model = Namespace(model=Model())
     prompts = (torch.tensor([[1, 99, 99, 2]]), torch.tensor([[1, 99, 99, 3]]))
     order = []
-
-    selected_baseline = "modelopt-triton" if latency_only else "modelopt"
 
     def measure(hf_model, actual, visual, tokens, prefill, decode, baseline, *, guided_first,
                 return_generation=False):
@@ -334,6 +343,7 @@ def test_suite_latency_generations_do_not_change_scored_prompt_counts(monkeypatc
                                 latency_protocol=dict(fixed_new_tokens=16, baseline=selected_baseline))
     assert calls == ([16] * 4 if latency_only else [1, 16, 16, 16, 16]) * 2
     assert order == [False, True]
+    assert scored_with_fused == (["prefill"] * 2 if not latency_only and selected_baseline == "modelopt-triton" else [])
     if latency_only:
         assert "metrics" not in result
     else:

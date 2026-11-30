@@ -20,7 +20,7 @@ from attention_study import visual_token_mask
 from binary_phase_controls import (
     DECODE_KEY_BUDGET_COUNTS, DecodeBudgets, add_guided_kernel_arguments, guided_kernel_options,
     guided_latency_protocol, guided_latency_summary,
-    paired_guided_latency, print_guided_latency, random_prefill_gate,
+    modelopt_triton_attention, paired_guided_latency, print_guided_latency, random_prefill_gate,
 )
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS, DecodeVisualLinks
 from post_blasst_tiles import PostBLASSTTiles
@@ -314,6 +314,10 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
                  prepared_task=None, latency_protocol=None):
     comparison = args.comparison
     latency_only = getattr(args, "latency_only", False)
+    fused_accuracy = latency_protocol is not None and (
+        latency_protocol["baseline"] == "modelopt-triton" and not latency_only
+    )
+    fused_baseline = arm == "baseline" and fused_accuracy
     # lmms-eval 0.7.4 passes options positionally to visual callbacks with two parameters.
     task_config = prepared_task
     if task_config is None:
@@ -331,6 +335,8 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
         if not isinstance(decode_tokens, int) or decode_tokens < 1:
             raise ValueError(f"{task}: Triton audit requires a positive task max_new_tokens")
         runs.append(TritonRun(args, arm, reference_masks.setdefault("triton", {}), decode_tokens))
+    elif fused_baseline:
+        runs.append(DecodeRun(args, arm, {}))
     elif not latency_only:
         for mode, runner in (("prefill", PrefillRun), ("decode", DecodeRun)):
             if (mode == "prefill" and comparison != "decode-only") or (
@@ -348,22 +354,36 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     ba.STATE["qkv_hook"] = None
     ba.STATE["collect_stats"] = False
     measuring = False
+    scoring_hook = None
     latency_cases = []
     latency_prompt_ids = sha256()
     hf_model = model.model
     original_generate = None
-    if arm == "baseline" and latency_protocol is not None:
+    measure_latency = arm == "baseline" and latency_protocol is not None
+    if measure_latency or fused_accuracy:
         original_generate = hf_model.generate
         owns_generate = "generate" in vars(hf_model)
 
         def generate_with_latency(**inputs):
-            nonlocal measuring
+            nonlocal measuring, scoring_hook
             if measuring:
                 return original_generate(**inputs)
             ids = inputs["input_ids"][0].cpu()
             visual = visual_token_mask(ids, image_token_id=hf_model.config.image_token_id,
                                        video_token_id=hf_model.config.video_token_id)
-            output = None if latency_only else original_generate(**inputs)
+            previous_hook = ba.STATE["qkv_hook"]
+            if fused_baseline or (fused_accuracy and not visual.any()):
+                scoring_hook = modelopt_triton_attention(
+                    args.prefill_lambda, args.decode_lambda, inputs, inputs["max_new_tokens"],
+                )
+            try:
+                output = None if latency_only else original_generate(**inputs)
+            finally:
+                if scoring_hook is not None:
+                    ba.STATE["qkv_hook"] = previous_hook
+                    scoring_hook = None
+            if not measure_latency:
+                return output
             measuring = True
             try:
                 options = guided_kernel_options(args)
@@ -388,9 +408,20 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
         if not measuring:
             for run in runs:
                 run.before_forward(module, positional, kwargs)
+            if scoring_hook is not None:
+                ba.STATE["qkv_hook"] = scoring_hook
 
     hook = hf_model.register_forward_pre_hook(before_forward, with_kwargs=True) if runs else None
+    ocr_scores = None
     try:
+        if task == "ocrbench" and not latency_only:
+            if task_config == task:
+                task_config = load_task(task, task_config, task_manager)
+            scorer = task_config.aggregation()["ocrbench_accuracy"]
+            # The YAML loader can import a separate copy of the accumulator per scorer.
+            ocr_scores = scorer.__globals__.get("OCRBench_score")
+            if ocr_scores is not None:
+                ocr_scores.update(dict.fromkeys(ocr_scores, 0))
         report = simple_evaluate(
             model=model, tasks=[task_config], task_manager=task_manager, batch_size=1, num_fewshot=0,
             limit=None if prepared_task is not None else args.limit, bootstrap_iters=0, log_samples=False,
@@ -430,7 +461,11 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     result = dict(metrics=metrics, counts=counts, prompt_sha256=runs[0].prompt_ids.hexdigest(),
                   generation=report["configs"][task].get("generation_kwargs"),
                   samples=report["n-samples"][task])
-    if original_generate is not None:
+    if ocr_scores is not None:
+        key = "ocrbench_accuracy,none"
+        result["native_ocrbench_score"] = metrics[key]
+        metrics[key] *= 1000 / result["samples"]["effective"]
+    if measure_latency:
         if len(latency_cases) != counts["visual_prompts"] + counts["text_only_prompts"]:
             raise RuntimeError(f"{task}: timing did not cover exactly the scored prompts")
         result["latency"] = guided_latency_summary(latency_cases, latency_protocol)
@@ -584,6 +619,8 @@ def main():
     if use_triton:
         result.update(triton_version=triton.__version__,
                       arm_backends={"baseline": "torch", "guided_torch": "torch", "guided": "triton", "random": "triton"})
+        if args.latency_tokens is not None and args.latency_baseline == "modelopt-triton":
+            result["arm_backends"]["baseline"] = "modelopt-triton"
     if args.latency_only:
         settings.pop("random_control")
         result["arm_backends"] = {"baseline": args.latency_baseline, "guided": "triton"}

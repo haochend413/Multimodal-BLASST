@@ -22,7 +22,7 @@ from binary_tv_pipeline import BinaryTVPipeline
 from binary_phase_controls import (
     DecodeBudgets, add_guided_kernel_arguments, case_rng, compare_guided_backends, guided_kernel_options,
     guided_latency_protocol, guided_latency_summary,
-    latency_summary, modelopt_attention, paired_guided_latency, print_guided_latency,
+    latency_summary, modelopt_attention, modelopt_triton_attention, paired_guided_latency, print_guided_latency,
     random_prefill_gate, timed_generation,
 )
 from decode_visual_links import DecodeVisualLinks
@@ -880,6 +880,7 @@ def _run_tv_vv_sweep(args, parser, samples):
     mask_study = getattr(args, "binary_mask_study", False) or decode_key_match
     timing = getattr(args, "time_modelopt", False)
     latency_tokens = getattr(args, "latency_tokens", None)
+    fused_baseline = latency_tokens is not None and args.latency_baseline == "modelopt-triton"
     use_triton = getattr(args, "guided_backend", "torch") == "triton"
     matched_random = getattr(args, "matched_random", False) or decode_key_match
     query_study = getattr(args, "prefill_visual_query_study", False)
@@ -1058,6 +1059,8 @@ def _run_tv_vv_sweep(args, parser, samples):
                                                                   **guided_kernel_options(args))
         except ImportError as error:
             parser.error(f"install nvidia-modelopt for the ModelOpt latency baseline ({error})")
+    if fused_baseline:
+        report["variant_labels"]["baseline"] = "ModelOpt Triton BLASST"
     if shard:
         try:
             vqa_shards.resume(report, args.output, samples, args.sample_index)
@@ -1135,6 +1138,7 @@ def _run_tv_vv_sweep(args, parser, samples):
             if args.vqa_accuracy:
                 run.question = f"{benchmark['question_text']}\n{protocol.instruction}"
             run.measure_latency = latency_tokens is not None and name == "baseline"
+            run.use_modelopt_triton = fused_baseline and name == "baseline"
             before = {phase: ba.STATE["phase_stats"].get(phase, {}).copy() for phase in measured_phases}
             if warmup:
                 collect(run, parser, benchmark, sample_id)
@@ -1194,7 +1198,8 @@ def _run_tv_vv_sweep(args, parser, samples):
             result = dict(answer=answer, **trace)
             if "generated_tokens" in metadata:
                 result["generated_tokens"] = metadata["generated_tokens"]
-            for phase in measured_phases if getattr(run, "guided_backend", "torch") != "triton" else ():
+            torch_audit = getattr(run, "guided_backend", "torch") != "triton" and not run.use_modelopt_triton
+            for phase in measured_phases if torch_audit else ():
                 after = ba.STATE["phase_stats"].get(phase, {})
                 result[f"{phase}_tiles"] = after.get("causal", 0) - before[phase].get("causal", 0)
                 result[f"{phase}_tiles_skipped"] = after.get("skipped", 0) - before[phase].get("skipped", 0)
@@ -1619,6 +1624,10 @@ def _collect(args, parser, benchmark, sample_id, score_stream: BinaryIO | None) 
             ba.STATE["vv_prefix_visual"] = visual.to(inputs.input_ids.device)
         ba.STATE["observer"] = None if args.jl_live else recorder.observe
         jl_study = _attach_study(args, recorder, config.num_hidden_layers)
+        if getattr(args, "use_modelopt_triton", False):
+            ba.STATE["qkv_hook"] = modelopt_triton_attention(
+                args.lam, args.decode_lambda or args.lam, inputs, args.decode_tokens,
+            )
         timing = {}
         with torch.inference_mode():
             if getattr(args, "time_modelopt", False):

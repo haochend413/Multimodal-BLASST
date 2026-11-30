@@ -7,11 +7,11 @@ esac
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." || exit 1
 results_root="${BLASST_RESULTS_DIR:-$HOME/blasst-results}"
-output_dir="$results_root/triton-vs-modelopt/$mode"
+output_dir="$results_root/triton-vs-modelopt/accuracy-latency-skips/$mode"
 mkdir -p "$output_dir" || exit 1
 
 common=(--guided-backend triton --guided-autotune --guided-exp2
-        --guided-kv-splits 4 --latency-only --latency-tokens 16
+        --guided-kv-splits 4 --latency-tokens 16
         --latency-baseline modelopt-triton)
 image_args=(--comparison combined --prefill-lambda 0.9 --decode-lambda 0.3)
 lf_args=(--benchmark vizwiz-lf --manifest "$results_root/vizwiz-lf-600.json"

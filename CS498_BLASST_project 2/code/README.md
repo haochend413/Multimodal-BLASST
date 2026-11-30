@@ -642,6 +642,12 @@ The same latency flags work for this manifest runner. For VizWiz-LF, use
 Add `--latency-only --latency-baseline modelopt-triton` for the paired
 comparison with ModelOpt's fused kernel.
 
+`bash code/run_triton_latency_panel.sh pilot20` and
+`bash code/run_triton_latency_panel.sh full` evaluate the eight-benchmark panel.
+They save task scores and guided/random skip counters from normal generation,
+plus TTFT and TPOT against ModelOpt Triton from a separate fixed-16-token pass.
+Reports go under `~/blasst-results/triton-vs-modelopt/accuracy-latency-skips/`.
+
 To diagnose cross-layer T→T → T→V in prefill, run:
 
 ```bash
