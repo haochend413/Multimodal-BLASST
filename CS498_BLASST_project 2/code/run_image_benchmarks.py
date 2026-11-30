@@ -17,7 +17,10 @@ import torch
 
 import blasst_attn as ba
 from attention_study import visual_token_mask
-from binary_phase_controls import DECODE_KEY_BUDGET_COUNTS, DecodeBudgets, random_prefill_gate
+from binary_phase_controls import (
+    DECODE_KEY_BUDGET_COUNTS, DecodeBudgets, guided_latency_protocol, guided_latency_summary,
+    paired_guided_latency, print_guided_latency, random_prefill_gate,
+)
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS, DecodeVisualLinks
 from post_blasst_tiles import PostBLASSTTiles
 from tile_calibration import write_json
@@ -306,7 +309,7 @@ def sampled_task(task, task_config, manager, limit, seed):
 
 
 def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_manager, reference_masks,
-                 prepared_task=None):
+                 prepared_task=None, latency_protocol=None):
     comparison = args.comparison
     # lmms-eval 0.7.4 passes options positionally to visual callbacks with two parameters.
     task_config = prepared_task
@@ -341,7 +344,39 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     ba.STATE["decode_visual_links"] = None
     ba.STATE["qkv_hook"] = None
     ba.STATE["collect_stats"] = False
-    hooks = [model.model.register_forward_pre_hook(run.before_forward, with_kwargs=True) for run in runs]
+    measuring = False
+    latency_cases = []
+    hf_model = model.model
+    original_generate = None
+    if arm == "baseline" and latency_protocol is not None:
+        original_generate = hf_model.generate
+        owns_generate = "generate" in vars(hf_model)
+
+        def generate_with_latency(**inputs):
+            nonlocal measuring
+            output = original_generate(**inputs)
+            if not measuring:
+                ids = inputs["input_ids"][0].cpu()
+                visual = visual_token_mask(ids, image_token_id=hf_model.config.image_token_id,
+                                           video_token_id=hf_model.config.video_token_id)
+                measuring = True
+                try:
+                    latency_cases.append(paired_guided_latency(
+                        hf_model, inputs, visual, latency_protocol["fixed_new_tokens"], args.prefill_lambda,
+                        args.decode_lambda, latency_protocol["baseline"], guided_first=bool(len(latency_cases) % 2),
+                    ))
+                finally:
+                    measuring = False
+            return output
+
+        hf_model.generate = generate_with_latency
+
+    def before_forward(module, positional, kwargs):
+        if not measuring:
+            for run in runs:
+                run.before_forward(module, positional, kwargs)
+
+    hook = hf_model.register_forward_pre_hook(before_forward, with_kwargs=True)
     try:
         report = simple_evaluate(
             model=model, tasks=[task_config], task_manager=task_manager, batch_size=1, num_fewshot=0,
@@ -353,8 +388,12 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
         for run in runs:
             run.finish_prompt()
     finally:
-        for hook in hooks:
-            hook.remove()
+        hook.remove()
+        if original_generate is not None:
+            if owns_generate:
+                hf_model.generate = original_generate
+            else:
+                del hf_model.generate
         ba.STATE["tv_guided_vv"] = old_policy
         ba.STATE["decode_visual_links"] = old_links
         ba.STATE["qkv_hook"] = old_hook
@@ -367,9 +406,15 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
                for key, value in report["results"][task].items()
                if "," in key and "_stderr" not in key and isinstance(value, Real)}
     counts = {key: value for run in runs for key, value in run.counts.items()}
-    return dict(metrics=metrics, counts=counts, prompt_sha256=runs[0].prompt_ids.hexdigest(),
-                generation=report["configs"][task].get("generation_kwargs"),
-                samples=report["n-samples"][task])
+    result = dict(metrics=metrics, counts=counts, prompt_sha256=runs[0].prompt_ids.hexdigest(),
+                  generation=report["configs"][task].get("generation_kwargs"),
+                  samples=report["n-samples"][task])
+    if original_generate is not None:
+        if len(latency_cases) != counts["visual_prompts"] + counts["text_only_prompts"]:
+            raise RuntimeError(f"{task}: timing did not cover exactly the scored prompts")
+        result["latency"] = guided_latency_summary(latency_cases, latency_protocol)
+        result["latency_cases"] = latency_cases
+    return result
 
 
 def main():
@@ -388,6 +433,9 @@ def main():
                         default="pair-matched", help="guided versus random attention comparison")
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="use Triton for both combined guided and matched random arms")
+    parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
+    parser.add_argument("--latency-baseline", choices=("modelopt", "torch"), default="modelopt",
+                        help="implementation of original BLASST for the latency comparison")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
                         help="square prefill tile size for post-blasst-tiles (default: 32)")
     parser.add_argument("--limit", type=int, help="pilot size per task; MME requires full question pairs")
@@ -400,6 +448,8 @@ def main():
     use_triton = args.guided_backend == "triton"
     if use_triton and not combined:
         parser.error("--guided-backend triton requires --comparison combined")
+    if args.latency_tokens is not None and (not use_triton or args.latency_tokens < 2):
+        parser.error("--latency-tokens requires --guided-backend triton and at least two tokens")
     if decode_only and not args.benchmarks and args.limit is None:
         args.limit = 1000
     defaults = ANY_VOTE_BENCHMARKS if decode_only else BENCHMARKS
@@ -451,6 +501,12 @@ def main():
             import triton
         except ImportError as error:
             parser.error(f"--guided-backend triton needs CUDA Triton ({error})")
+    latency_protocol = None
+    if args.latency_tokens is not None:
+        try:
+            latency_protocol = guided_latency_protocol(args.latency_tokens, args.latency_baseline)
+        except ImportError as error:
+            parser.error(f"install nvidia-modelopt for the ModelOpt latency baseline ({error})")
 
     class BenchmarkModel(Qwen2_5_VL):
         def clean(self):
@@ -479,6 +535,9 @@ def main():
         settings.pop("mme_pairs")
     if not use_triton:
         settings.pop("guided_backend")
+    if args.latency_tokens is None:
+        settings.pop("latency_tokens")
+        settings.pop("latency_baseline")
     if args.comparison == "post-blasst-tiles":
         settings["tile_size"] = args.tile_size
     settings["random_control"] = {
@@ -523,7 +582,7 @@ def main():
             print(f"Evaluating {name} / {arm}", flush=True)
             side_output = output.parent / f"{output.stem}-details" / name / arm
             results[arm] = evaluate_arm(model, args, arm, task, side_output, simple_evaluate, manager, reference_masks,
-                                        prepared_task=prepared_task)
+                                        prepared_task=prepared_task, latency_protocol=latency_protocol)
             results[arm]["score"] = sum(results[arm]["metrics"][key] for key in primary_metrics)
         if len({arm["prompt_sha256"] for arm in results.values()}) != 1:
             raise RuntimeError(f"{name}: the arms did not evaluate identical tokenized prompts")
@@ -543,8 +602,13 @@ def main():
             winner = "no comparison (zero tile drops)"
         result["benchmarks"][name] = dict(task=task, primary_metrics=primary_metrics, arms=results, winner=winner,
                                           **sample_info)
+        if latency_protocol is not None:
+            result["benchmarks"][name]["latency"] = results["baseline"].pop("latency")
+            result["benchmarks"][name]["latency_cases"] = results["baseline"].pop("latency_cases")
         write_json(output, result)
         print(f"{name} · " + " · ".join(f"{arm} {values['score']:.4g}" for arm, values in results.items()))
+        if latency_protocol is not None:
+            print_guided_latency(result["benchmarks"][name]["latency"])
         if use_triton:
             guided_counts = results["guided"]["counts"]
             print(f"Prefill QK tiles bypassed: guided {guided_counts['triton_prefill_qk_tiles_bypassed']:,}/"

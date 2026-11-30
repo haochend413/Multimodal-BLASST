@@ -310,6 +310,14 @@ matched random. MME samples 25 complete pairs with all categories represented.
 The report includes actual prefill QK tiles skipped and visual decode key
 and tile counts for both Triton arms.
 
+Add `--latency-tokens 16` to also measure TTFT and TPOT on the same processed
+prompts. The accuracy arms keep the task's generation settings. The timed
+pass uses a fixed output length, warms up both arms on each prompt, and
+turns off sparsity audits. The baseline defaults to ModelOpt's original
+BLASST simulator. Use `--latency-baseline torch` to time the same original
+PyTorch BLASST implementation used for accuracy. Both timing arms use the
+chosen baseline for text-only prompts.
+
 | Benchmark | Harness task and headline metric |
 | --- | --- |
 | MME | `mme`, sum of the perception and cognition scores |
@@ -611,6 +619,8 @@ and each shared decode step's visual key count per layer and head. The
 report separates logically masked V→V pairs from whole prefill QK tiles
 that the GPU kernel bypassed. Decode mask parity is checked only while the
 PyTorch and Triton guided arms have the same generated token prefix.
+The same latency flags work for this manifest runner. For VizWiz-LF, use
+`--latency-tokens 128` to time long-form decode.
 
 To diagnose cross-layer T→T → T→V in prefill, run:
 

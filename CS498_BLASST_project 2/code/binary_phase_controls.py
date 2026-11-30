@@ -206,7 +206,8 @@ def modelopt_attention(prefill_lambda, decode_lambda, tile):
 
 def timed_generation(model, inputs, tokens):
     """Measure batch-one model.generate wall time with fixed output length."""
-    device = inputs.input_ids.device
+    input_ids = inputs["input_ids"]
+    device = input_ids.device
     first_token = None
     calls = 0
 
@@ -221,12 +222,13 @@ def timed_generation(model, inputs, tokens):
     try:
         torch.cuda.synchronize(device)
         start = perf_counter()
-        generated = model.generate(**inputs, min_new_tokens=tokens, max_new_tokens=tokens, do_sample=False)
+        generation = dict(inputs, min_new_tokens=tokens, max_new_tokens=tokens, do_sample=False)
+        generated = model.generate(**generation)
         torch.cuda.synchronize(device)
         end = perf_counter()
     finally:
         hook.remove()
-    if first_token is None or generated.shape[-1] - inputs.input_ids.shape[-1] != tokens:
+    if first_token is None or generated.shape[-1] - input_ids.shape[-1] != tokens:
         raise ValueError("Latency run requires fixed-length autoregressive generation of at least two tokens")
     return generated, dict(first_token_seconds=first_token - start, decode_seconds=end - first_token,
                            generation_seconds=end - start)
@@ -249,3 +251,67 @@ def latency_summary(cases, variants):
         result["decode_tokens_per_second"] = (tokens - len(rows)) / sum(row["decode_seconds"] for row in rows)
         summary[variant] = result
     return summary
+
+
+def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_lambda, baseline, *, guided_first):
+    """Warm and time unchanged inputs with the baseline and unaudited Triton."""
+    import blasst_attn as ba
+    from triton_guided import TritonGuidedAttention
+
+    settings = dict(
+        observer=None, qkv_hook=None, tv_guided_vv=None, decode_visual_links=None,
+        binary_tv_pipeline=None, vv_prefix_visual=None, prefill_region_max=None,
+        decode_region_max=None, collect_stats=False, record=False,
+    )
+    original = {key: ba.STATE[key] for key in settings}
+    baseline_hook = modelopt_attention(prefill_lambda, decode_lambda, ba.TILE) if baseline == "modelopt" else None
+    has_visual = bool(visual.any())
+    num_layers = model.config.text_config.num_hidden_layers
+    order = ("guided", "baseline") if guided_first else ("baseline", "guided")
+    result = {}
+    try:
+        ba.STATE.update(settings)
+        for warmup in (True, False):
+            for arm in order:
+                hook = baseline_hook
+                if arm == "guided" and has_visual:
+                    hook = TritonGuidedAttention(visual, num_layers, tokens, prefill_lambda, decode_lambda)
+                ba.STATE["qkv_hook"] = hook
+                with torch.inference_mode():
+                    _, elapsed = timed_generation(model, inputs, tokens)
+                if not warmup:
+                    result[arm] = dict(elapsed, generated_tokens=tokens)
+    finally:
+        ba.STATE.update(original)
+    return dict(prompt_tokens=inputs["input_ids"].shape[-1], visual_prompt=has_visual, results=result)
+
+
+def guided_latency_summary(cases, protocol):
+    arms = latency_summary(cases, ("baseline", "guided"))
+    return dict(protocol=protocol, arms=arms, requests=len(cases),
+                visual_requests=sum(case["visual_prompt"] for case in cases),
+                speedup_p50={
+                    "ttft": arms["baseline"]["first_token_seconds_p50"] / arms["guided"]["first_token_seconds_p50"],
+                    "tpot": arms["baseline"]["tpot_seconds_p50"] / arms["guided"]["tpot_seconds_p50"],
+                })
+
+
+def guided_latency_protocol(tokens, baseline):
+    from importlib.metadata import version
+
+    protocol = dict(baseline=baseline, fixed_new_tokens=tokens, batch_size=1,
+                    warmup_per_arm_per_prompt=1, arm_order="alternating", gpu=torch.cuda.get_device_name(),
+                    text_only="same baseline for both arms")
+    if baseline == "modelopt":
+        protocol["modelopt_version"] = version("nvidia-modelopt")
+    return protocol
+
+
+def print_guided_latency(report):
+    baseline = report["protocol"]["baseline"]
+    for arm, label in (("baseline", f"Original BLASST ({baseline})"), ("guided", "Triton guided")):
+        stats = report["arms"][arm]
+        print(f"  {label} · TTFT p50 {stats['first_token_seconds_p50'] * 1000:.2f} ms · "
+              f"TPOT p50 {stats['tpot_seconds_p50'] * 1000:.2f} ms/token")
+    speedup = report["speedup_p50"]
+    print(f"  Triton p50 speedup · TTFT {speedup['ttft']:.3f}× · TPOT {speedup['tpot']:.3f}×")

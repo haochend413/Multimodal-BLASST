@@ -8,7 +8,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 
 from answer_benchmarks import ANSWER_BENCHMARKS, VQAV2
-from binary_phase_controls import DECODE_KEY_BUDGET_COUNTS, TRITON_AUDIT_COUNTS
+from binary_phase_controls import DECODE_KEY_BUDGET_COUNTS, TRITON_AUDIT_COUNTS, guided_latency_summary, print_guided_latency
 from binary_tv_pipeline import BINARY_TV_COUNTS
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS
 from tile_calibration import write_json
@@ -184,6 +184,7 @@ def merge(paths, output):
     predictions = defaultdict(list)
     seen_shards = set()
     question_ids = set()
+    latency_cases = []
     config, manifest = None, None
     for path in paths:
         report = json.loads(path.read_text())
@@ -196,7 +197,8 @@ def merge(paths, output):
                     "binary_tv_pipeline", "prefill_visual_query_study", "binary_mask_study",
                     "binary_tv_prefill_diagnostics", "prefill_vv_drop_sweep", "prefill_vv_drop_order",
                     "decode_tv_drop_sweep", "decode_key_match_study", "random_seed", "combined_only",
-                    "random_prefill_budget", "random_decode_budget", "sample_seed", "guided_backend", "triton_version"):
+                    "random_prefill_budget", "random_decode_budget", "sample_seed", "guided_backend", "triton_version",
+                    "latency_protocol"):
             if key in report:
                 expected_config[key] = report[key]
         expected_manifest = {key: shard[key] for key in ("count", "manifest_questions", "manifest_sha256")}
@@ -220,6 +222,8 @@ def merge(paths, output):
                 raise ValueError(f"{path} has a duplicate question ID or incomplete pair")
             question_ids.add(qid)
             accumulate(totals, case, protocol=PROTOCOLS_BY_METRIC[config["answer_metric"]])
+            if "latency_protocol" in config:
+                latency_cases.append(case["latency"])
             for name, result in case["results"].items():
                 predictions[name].append({"question_id": qid, "answer": result["answer"]})
         seen_shards.add(shard["index"])
@@ -229,6 +233,8 @@ def merge(paths, output):
     total = manifest.get("selection_count", manifest["manifest_questions"])
     merged = dict(config, pairs_requested=total, pairs_completed=len(question_ids), cases=[],
                   summary=summarize(totals, protocol=PROTOCOLS_BY_METRIC[config["answer_metric"]]), vqa_merged=manifest)
+    if latency_cases:
+        merged["latency"] = guided_latency_summary(latency_cases, config["latency_protocol"])
     for pairs in predictions.values():
         pairs.sort(key=lambda row: row["question_id"])
     save_predictions(output, predictions)
@@ -249,6 +255,8 @@ def main():
         parser.error(str(error))
     protocol = PROTOCOLS_BY_METRIC[report["answer_metric"]]
     print_score_summary(report["summary"], protocol=protocol)
+    if "latency" in report:
+        print_guided_latency(report["latency"])
     print(f"Wrote merged VQA report to {args.output}")
 
 

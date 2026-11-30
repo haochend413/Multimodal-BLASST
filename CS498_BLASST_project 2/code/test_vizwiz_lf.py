@@ -144,7 +144,9 @@ def test_vizwiz_lf_combined_timing_only_runs_guided_and_modelopt(tmp_path, monke
     assert report["speedup_vs_modelopt"] == {"ttft_p50": 2, "tpot_p50": 3}
 
 
-def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_prefixes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("measure_latency", [False, True])
+def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_prefixes(tmp_path, monkeypatch,
+                                                                                     measure_latency):
     image = tmp_path / "image.jpg"
     image.touch()
     manifest, output = tmp_path / "manifest.json", tmp_path / "accuracy.json"
@@ -157,9 +159,11 @@ def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_p
         "--binary-mask-study", "--combined-only", "--guided-backend", "triton",
         "--lambda", "0.9", "--decode-lambda", "0.9", "--output", str(output),
         "--vqa-shards", "1", "--vqa-shard-index", "0",
+        *(["--latency-tokens", "16", "--latency-baseline", "torch"] if measure_latency else []),
     ])
     monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(__version__="test"))
     monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(attention_study.torch.cuda, "get_device_name", lambda: "test GPU")
     visited = []
 
     def collect(args, *_):
@@ -167,7 +171,13 @@ def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_p
         data = dict(answer="A red light.", generated_tokens=3)
         budgets = args.decode_budgets
         if budgets is None:
+            assert args.measure_latency == measure_latency
+            if measure_latency:
+                result = dict(first_token_seconds=.4, decode_seconds=1.5, generation_seconds=1.9,
+                              generated_tokens=16)
+                data["latency"] = dict(visual_prompt=True, results={"baseline": result, "guided": result})
             return data
+        assert not args.measure_latency
         if args.gate_replay is not None:
             assert len(args.gate_replay[1]) == 1
             # The second step differs between the two guided backends.
@@ -194,6 +204,10 @@ def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_p
     assert guided["torch_decode_mask_mismatches"] == 0
     assert guided["torch_exact_generated_token_matches"] == 0
     assert guided["triton_prefill_qk_tile_bypass_pct"] == 25
+    if measure_latency:
+        assert report["latency_protocol"]["baseline"] == "torch"
+        assert report["latency"]["speedup_p50"] == {"ttft": 1, "tpot": 1}
+        assert report["summary"]["baseline"]["mean_generated_tokens"] == 3
 
 
 @pytest.mark.parametrize("history_study", [False, True])
