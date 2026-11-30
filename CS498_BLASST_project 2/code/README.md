@@ -572,6 +572,12 @@ only. ModelOpt computes dense QK before masking, and the repository variants
 are PyTorch implementations with mask construction and gathering overhead.
 The measurements characterize these implementations on the recorded GPU.
 
+Add `--combined-only` to `--binary-mask-study --time-modelopt` for a two-arm
+comparison of the joint guided gate and the ModelOpt simulator. This warms up
+both arms, alternates their order by request, and reports p50 TTFT and TPOT
+ratios relative to ModelOpt. Per-request TPOT divides elapsed time after the
+first token by the number of remaining generated tokens.
+
 To diagnose cross-layer T→T → T→V in prefill, run:
 
 ```bash

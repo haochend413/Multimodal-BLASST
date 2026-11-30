@@ -1,5 +1,6 @@
 """Exercise the long-answer manifest protocol and paired report."""
 import json
+import importlib.metadata
 import sys
 
 import pytest
@@ -88,6 +89,48 @@ def test_vizwiz_lf_matched_random_runs_three_arms_and_checkpoints(tmp_path, monk
     assert report["summary"][random_arm]["decode_visual_key_drop_pct"] == pytest.approx(200 / 3)
     assert report["summary"][random_arm]["shared_partial_head_steps"] == 1
     assert report["summary"][random_arm]["mean_decode_steps"] == 29
+
+
+def test_vizwiz_lf_combined_timing_only_runs_guided_and_modelopt(tmp_path, monkeypatch):
+    image = tmp_path / "image.jpg"
+    image.touch()
+    manifest, output = tmp_path / "manifest.json", tmp_path / "timing.json"
+    samples = [
+        dict(id=str(i), image=str(image), text_before="", question="What is shown?",
+             benchmark=dict(name="VizWiz-LF", question_id=i, question_text="What is shown?",
+                            reference_answers=["A red light."]))
+        for i in (1, 2)
+    ]
+    manifest.write_text(json.dumps(dict(schema="blasst-benchmark-manifest-v1", samples=samples)))
+    monkeypatch.setattr(sys, "argv", [
+        "attention_study.py", "--benchmark", "vizwiz-lf", "--manifest", str(manifest),
+        "--binary-mask-study", "--combined-only", "--time-modelopt", "--decode-tokens", "3",
+        "--lambda", "0.9", "--decode-lambda", "0.9", "--output", str(output),
+    ])
+    monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(attention_study.torch.cuda, "get_device_name", lambda: "test GPU")
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "test")
+    monkeypatch.setattr(attention_study, "modelopt_attention", lambda *_: None)
+    visited = []
+
+    def collect(args, *_):
+        assert not args.matched_random and args.decode_budgets is None
+        assert (args.token_gate, args.pipeline_decode_links) == (
+            (None, False) if args.use_modelopt else ("vv", True)
+        )
+        visited.append((args.sample_index, args.use_modelopt))
+        ttft, decode = (4, 12) if args.use_modelopt else (2, 4)
+        return dict(prompt_tokens=20, generated_tokens=3,
+                    timing=dict(first_token_seconds=ttft, decode_seconds=decode, generation_seconds=ttft + decode))
+
+    monkeypatch.setattr(attention_study, "collect", collect)
+    attention_study.main()
+    report = json.loads(output.read_text())
+    assert visited == [(0, True), (0, False), (0, True), (0, False), (1, False), (1, True)]
+    assert set(report["latency"]) == {"modelopt_simulator", "combined_binary"}
+    assert len(report["cases"]) == 2
+    assert report["latency"]["combined_binary"]["tpot_seconds_p95"] == 2
+    assert report["speedup_vs_modelopt"] == {"ttft_p50": 2, "tpot_p50": 3}
 
 
 @pytest.mark.parametrize("history_study", [False, True])

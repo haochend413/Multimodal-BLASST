@@ -258,7 +258,10 @@ def _default_output(args, manifest_sha256):
             parts.append(f"layer{args.decode_start_layer}")
         parts.append(f"seed{args.random_seed}")
     elif args.combined_only:
-        parts.extend(("combined-mask", f"seed{args.random_seed}"))
+        if args.time_modelopt:
+            parts.extend(("combined-modelopt-timing", f"new{args.decode_tokens}"))
+        else:
+            parts.extend(("combined-mask", f"seed{args.random_seed}"))
     elif args.decode_tv_drop_sweep:
         rates = "_".join(f"{rate:g}" for rate in args.decode_tv_drop_sweep)
         parts.extend(("decode-tv", f"drop{rates[:24]}", f"seed{args.random_seed}"))
@@ -338,7 +341,7 @@ def main() -> None:
     tv_vv.add_argument("--binary-mask-study", action="store_true",
                        help="compare binary prefill V→V, growing decode T→V, and their combination")
     parser.add_argument("--combined-only", action="store_true",
-                        help="with --binary-mask-study, compare BLASST, both guided gates, and matched random")
+                        help="compare both guided gates with BLASST and matched random, or time against ModelOpt alone")
     tv_vv.add_argument("--decode-key-match-study", action="store_true",
                        help="compare standard BLASST, guided decode, and random decode matched by visual key count")
     parser.add_argument("--decode-start-layer", type=int,
@@ -414,9 +417,9 @@ def main() -> None:
     if args.answer_protocol is not VQAV2:
         args.vqa_accuracy = True
     binary_study = args.binary_tv_pipeline or args.binary_tv_phase_study or args.binary_tv_prefill_diagnostics
-    if args.combined_only and (not args.binary_mask_study or args.time_modelopt):
-        parser.error("--combined-only requires --binary-mask-study without --time-modelopt")
-    args.matched_random |= args.combined_only
+    if args.combined_only and not args.binary_mask_study:
+        parser.error("--combined-only requires --binary-mask-study")
+    args.matched_random |= args.combined_only and not args.time_modelopt
     if (args.matched_random or args.time_modelopt) and not args.binary_mask_study:
         parser.error("--matched-random and --time-modelopt require --binary-mask-study")
     if args.matched_random and args.time_modelopt:
@@ -815,7 +818,8 @@ def _run_tv_vv_sweep(args, parser, samples):
     elif decode_key_match:
         variants.extend((("decode_binary", "decode"), ("decode_binary_random", "decode")))
     elif combined_only:
-        variants.extend((("combined_binary", "combined"), ("combined_binary_random", "combined")))
+        variants = ([("modelopt_simulator", None), ("combined_binary", "combined")] if timing else
+                    [("baseline", None), ("combined_binary", "combined"), ("combined_binary_random", "combined")])
     elif mask_study:
         variants.extend((("prefill_binary", "prefill"), ("decode_binary", "decode"),
                          ("combined_binary", "combined")))
@@ -881,12 +885,15 @@ def _run_tv_vv_sweep(args, parser, samples):
             "decode_binary": "Growing T→V decode only", "combined_binary": "Binary prefill and decode",
         }
         if combined_only:
-            report.update(combined_only=True, random_prefill_budget="visual_query_rows",
-                          random_decode_budget="visual_keys")
-            report["variant_labels"] = {
-                "baseline": "Original BLASST", "combined_binary": "Guided prefill and decode",
-                "combined_binary_random": "Matched random prefill and decode",
-            }
+            report["combined_only"] = True
+            if timing:
+                report["variant_labels"] = {"combined_binary": "Guided prefill and decode"}
+            else:
+                report.update(random_prefill_budget="visual_query_rows", random_decode_budget="visual_keys")
+                report["variant_labels"] = {
+                    "baseline": "Original BLASST", "combined_binary": "Guided prefill and decode",
+                    "combined_binary_random": "Matched random prefill and decode",
+                }
         if matched_random:
             report["random_seed"] = args.random_seed
             if not combined_only:
@@ -900,6 +907,8 @@ def _run_tv_vv_sweep(args, parser, samples):
             report["timing"] = dict(batch_size=1, warmup_requests_per_variant=1,
                                     forced_new_tokens=args.decode_tokens, gpu=torch.cuda.get_device_name(),
                                     torch=torch.__version__, modelopt=version("nvidia-modelopt"))
+            if combined_only:
+                report["timing"]["arm_order"] = "alternating by request"
     elif diagnostics:
         report["binary_tv_pipeline"] = True
         report["binary_tv_prefill_diagnostics"] = True
@@ -966,7 +975,13 @@ def _run_tv_vv_sweep(args, parser, samples):
                 case.update(question=benchmark["question_text"], reference_answers=references)
         query_gate = None
         guided_traces = {}
-        for name, value in variants:
+        ordered = variants
+        if timing and combined_only and (index - args.sample_index) % 2:
+            ordered = variants[::-1]
+        schedule = [(name, value, False) for name, value in ordered]
+        if timing and index == args.sample_index:
+            schedule = [(name, value, True) for name, value in ordered] + schedule
+        for name, value, warmup in schedule:
             # An ungated vote trace provides the baseline's causal V→V denominator.
             threshold = value if not (has_top_k or decode_links or binary or query_study or mask_study or drop_rates) else None
             run = argparse.Namespace(**dict(vars(args), sample_index=index, tv_vv_threshold=threshold,
@@ -1014,8 +1029,9 @@ def _run_tv_vv_sweep(args, parser, samples):
             if args.vqa_accuracy:
                 run.question = f"{benchmark['question_text']}\n{protocol.instruction}"
             before = {phase: ba.STATE["phase_stats"].get(phase, {}).copy() for phase in measured_phases}
-            if timing and index == args.sample_index:
+            if warmup:
                 collect(run, parser, benchmark, sample_id)
+                continue
             metadata = collect(run, parser, benchmark, sample_id)
             if prefill_drop_rates:
                 trace = {key: item for key, item in metadata["tv_guided_vv"].items() if key != "layers"}
@@ -1059,6 +1075,7 @@ def _run_tv_vv_sweep(args, parser, samples):
                     raise ValueError("The whole-query gate differs from the recorded V→V-only mask")
                 trace = {key: item for key, item in trace.items() if key != "layers"}
             if timing:
+                case["prompt_tokens"] = metadata["prompt_tokens"]
                 case["results"][name] = dict(trace, generated_tokens=metadata["generated_tokens"])
                 continue
             answer = metadata.get("answer")
@@ -1102,6 +1119,13 @@ def _run_tv_vv_sweep(args, parser, samples):
         if not shard or done % vqa_shards.CHECKPOINT_INTERVAL == 0 or done == len(samples):
             if timing:
                 report["latency"] = latency_summary(report["cases"], dict(variants))
+                if combined_only:
+                    reference = report["latency"]["modelopt_simulator"]
+                    guided = report["latency"]["combined_binary"]
+                    report["speedup_vs_modelopt"] = {
+                        "ttft_p50": reference["first_token_seconds_p50"] / guided["first_token_seconds_p50"],
+                        "tpot_p50": reference["tpot_seconds_p50"] / guided["tpot_seconds_p50"],
+                    }
             else:
                 report["summary"] = vqa_shards.summarize(totals, protocol=protocol) if args.vqa_accuracy else totals
             write_json(args.output, report)
@@ -1110,6 +1134,8 @@ def _run_tv_vv_sweep(args, parser, samples):
                 policy = "visual-query gates"
             if decode_key_match:
                 policy = "guided and key-matched random decode"
+            elif combined_only and timing:
+                policy = "guided combined and ModelOpt latency"
             elif combined_only:
                 policy = "BLASST, guided combined, and matched random combined"
             elif mask_study:
@@ -1122,9 +1148,13 @@ def _run_tv_vv_sweep(args, parser, samples):
     print(f"Wrote paired attention report to {args.output}")
     if timing:
         for name, stats in report["latency"].items():
-            print(f"{name}: median first token {stats['first_token_seconds_p50'] * 1000:.1f} ms · "
-                  f"median request {stats['generation_seconds_p50'] * 1000:.1f} ms · "
+            print(f"{name}: TTFT p50 {stats['first_token_seconds_p50'] * 1000:.2f} ms · "
+                  f"TPOT p50 {stats['tpot_seconds_p50'] * 1000:.2f} ms/token · "
                   f"decode {stats['decode_tokens_per_second']:.2f} tokens/s")
+        if combined_only:
+            speedup = report["speedup_vs_modelopt"]
+            print(f"Guided vs ModelOpt, p50 speedup: TTFT {speedup['ttft_p50']:.3f}× · "
+                  f"TPOT {speedup['tpot_p50']:.3f}×")
         return
     if args.vqa_accuracy:
         if not shard:

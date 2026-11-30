@@ -199,8 +199,11 @@ def latency_summary(cases, variants):
     for variant in variants:
         rows = [case["results"][variant] for case in cases]
         result = {}
-        for field in ("first_token_seconds", "decode_seconds", "generation_seconds"):
-            values = sorted(row[field] for row in rows)
+        series = {field: [row[field] for row in rows]
+                  for field in ("first_token_seconds", "decode_seconds", "generation_seconds")}
+        series["tpot_seconds"] = [row["decode_seconds"] / (row["generated_tokens"] - 1) for row in rows]
+        for field, values in series.items():
+            values.sort()
             for percentile in (50, 95):
                 result[f"{field}_p{percentile}"] = values[ceil(len(values) * percentile / 100) - 1]
         tokens = sum(row["generated_tokens"] for row in rows)
