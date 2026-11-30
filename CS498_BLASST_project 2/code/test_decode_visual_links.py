@@ -144,11 +144,12 @@ def test_mixed_key_tile_requires_visual_score_to_pass(monkeypatch):
 
 
 @pytest.mark.parametrize("keep_previous", [True, False])
-def test_generated_link_is_reused_only_for_a_kept_text_key(monkeypatch, keep_previous):
+@pytest.mark.parametrize("decode_capacity", [0, 2])
+def test_generated_link_is_reused_only_for_a_kept_text_key(monkeypatch, keep_previous, decode_capacity):
     monkeypatch.setattr(ba, "TILE", 2)
     visual = torch.tensor([False, False, True, True, True, True, False, False])
     old = DecodeVisualLinks(visual, 2)
-    growing = DecodeVisualLinks(visual, 2, extend_history=True)
+    growing = DecodeVisualLinks(visual, 2, extend_history=True, decode_capacity=decode_capacity)
     q = torch.ones(1, 3, 1, 1)
     k = torch.tensor([10., 10., 0., 0., 12., 12., 0., 0., 10., 10.]).view(1, 1, 10, 1)
     k = k.expand(1, 3, 10, 1)
@@ -164,6 +165,7 @@ def test_generated_link_is_reused_only_for_a_kept_text_key(monkeypatch, keep_pre
     growing_first, _ = growing.decode(0, q, k[..., :9, :], v[..., :9, :], None, 1., cutoff, ba.score_tiles)
     torch.testing.assert_close(fixed_first, growing_first, atol=0, rtol=0)
     links, history, *_ = growing.layers[0]
+    storage = links.untyped_storage().data_ptr()
     assert links[:, 8].tolist() == [[False, True]] * 3
     assert history[:, 8].all()
     assert old.layers[0][0].shape[1] == 8
@@ -174,6 +176,7 @@ def test_generated_link_is_reused_only_for_a_kept_text_key(monkeypatch, keep_pre
     mask = None
     fixed_second, _ = old.decode(0, q, k, v, mask, 1., cutoff, ba.score_tiles)
     growing_second, _ = growing.decode(0, q, k, v, mask, 1., cutoff, ba.score_tiles)
+    assert growing.layers[0][0].untyped_storage().data_ptr() == storage
     torch.testing.assert_close(fixed_second, growing_second, atol=0, rtol=0)
     assert old.counts["decode_visual_tiles_bypassed"] == 0
     assert growing.counts["decode_generated_history_head_steps"] == (3 if keep_previous else 0)

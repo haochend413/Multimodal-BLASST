@@ -162,7 +162,8 @@ def causal_tiles(Sq: int, Skv: int, offset: int) -> torch.Tensor:
 def score_tiles(scores, allowed, mask=None, *, tile_size=None):
     """Apply the attention masks and partition scores along the key axis."""
     tile_size = TILE if tile_size is None else tile_size
-    scores = scores.masked_fill(~allowed, NEG_INF)
+    if allowed is not None:
+        scores = scores.masked_fill(~allowed, NEG_INF)
     if mask is not None:
         if mask.dtype == torch.bool:
             scores = scores.masked_fill(~mask, NEG_INF)
@@ -186,15 +187,14 @@ def mask_chunk(mask, start, end, query_len, key_len):
     return mask if mask.shape[-2] == 1 else mask[..., start:end, :]
 
 
-def token_gated_scores(query, key, dropped, visual_keys, scaling, *, skip_whole_query=False):
+def token_gated_scores(query, key, dropped, text_columns, scaling, *, skip_whole_query=False):
     """Compute QK only on the query and key subsets admitted by the gate."""
     scores = query.new_full((*query.shape[:-1], key.shape[-2]), NEG_INF)
-    kept_rows = (~dropped).nonzero().flatten()
+    kept_rows = (~dropped).nonzero().flatten().to(query.device, non_blocking=True)
     if kept_rows.numel():
         scores[..., kept_rows, :] = query[..., kept_rows, :] @ key.transpose(-1, -2) * scaling
     if not skip_whole_query:
-        dropped_rows = dropped.nonzero().flatten()
-        text_columns = (~visual_keys).nonzero().flatten()
+        dropped_rows = dropped.nonzero().flatten().to(query.device, non_blocking=True)
         scores[..., dropped_rows[:, None], text_columns] = (
             query[..., dropped_rows, :] @ key[..., text_columns, :].transpose(-1, -2) * scaling
         )
@@ -282,8 +282,10 @@ def blasst_attention_forward(
             if layer_idx not in links.layers or Skv < len(links.visual):
                 raise ValueError("Decode visual links require a prefilled, position-aligned KV cache")
             mask = mask_chunk(attention_mask, 0, 1, Sq, Skv)
-            output, skip = links.decode(layer_idx, query, key, value, mask, scaling, ln_lam, score_tiles)
-            if STATE["collect_stats"]:
+            collect_stats = STATE["collect_stats"]
+            output, skip = links.decode(layer_idx, query, key, value, mask, scaling, ln_lam, score_tiles,
+                                        return_skip=collect_stats)
+            if collect_stats:
                 phase_stats = STATE["phase_stats"].setdefault("decode", {"skipped": 0, "causal": 0})
                 phase_stats["skipped"] += int(skip.sum())
                 phase_stats["causal"] += skip.numel()
@@ -355,18 +357,18 @@ def blasst_attention_forward(
             else:
                 tv_layer.bypassed[query_tile] = len(bypass)
         if token_bypass:
-            s, kept_rows = token_gated_scores(q32, key32, token_drops.to(query.device),
-                                             policy.visual.to(query.device), scaling, skip_whole_query=skip_whole_query)
+            s, kept_rows = token_gated_scores(q32, key32, token_drops, policy.text_columns(query.device),
+                                             scaling, skip_whole_query=skip_whole_query)
             if mask is not None and mask.dtype != torch.bool:
                 s = s.masked_fill(mask <= torch.finfo(mask.dtype).min, NEG_INF)
             s_t = score_tiles(s, allowed, mask, tile_size=tile_size)
         elif not bypass:
             s = torch.matmul(q32, key32.transpose(-1, -2)) * scaling      # [B, H, r, Skv] fp32
             s_t = score_tiles(s, allowed, mask, tile_size=tile_size)
-        row_margins = (regions.row_margins(s_t, Skv) if regions is not None
-                       else row_tile_margins(s_t.amax(-1)))
+        tile_max = s_t.amax(-1) if regions is None or links is not None else None
+        row_margins = regions.row_margins(s_t, Skv) if regions is not None else row_tile_margins(tile_max)
         if links is not None:
-            links.record(layer_idx, r0, s_t, ln_lam, mask)
+            links.record(layer_idx, r0, s_t, ln_lam, mask, tile_max=tile_max)
         if binary is not None:
             binary.record_standard_links(layer_idx, r0 + offset, s_t, mask, ln_lam, phase)
         margin = row_margins.amax(-2)

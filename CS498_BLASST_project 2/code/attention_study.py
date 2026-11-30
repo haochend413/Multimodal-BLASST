@@ -1294,12 +1294,14 @@ def _attach_study(args, recorder):
         if args.token_gate:
             ba.STATE["tv_guided_vv"] = TVGuidedVV(
                 recorder.visual, ba.TILE, None, replay=args.gate_replay, token_gate=args.token_gate,
+                collect_counts=not args.time_modelopt,
             )
         if args.pipeline_decode_links:
             ba.STATE["decode_visual_links"] = DecodeVisualLinks(
                 recorder.visual, ba.TILE, extend_history=True, budgets=args.decode_budgets,
                 collect_counts=not args.time_modelopt,
                 first_decode_layer=getattr(args, "decode_start_layer", None) or 0,
+                decode_capacity=args.decode_tokens - 1,
             )
         return None
     if getattr(args, "binary_tv_pipeline", False):

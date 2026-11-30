@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from decimal import Decimal
+from functools import cached_property
 from random import Random
 
 import torch
@@ -18,7 +19,7 @@ class TVGuidedVV:
 
     def __init__(self, visual, tile_size, threshold, *, replay=None, top_percent=None, token_percent=None,
                  token_gate=None, token_drop_percent=None, random_drop=False, drop_seed="", drop_highest=False,
-                 start_layer=1, full_vv=False, tile_pruning=None):
+                 start_layer=1, full_vv=False, tile_pruning=None, collect_counts=True):
         self.visual = visual.cpu().bool()
         self.tile_size = tile_size
         self.threshold = threshold
@@ -27,6 +28,7 @@ class TVGuidedVV:
         self.first_gated_layer = start_layer
         self.full_vv = full_vv
         self.tile_pruning = tile_pruning
+        self.collect_counts = collect_counts
         self.token_gate = token_gate
         self.token_drop_percent = token_drop_percent
         self.random_drop = random_drop
@@ -40,6 +42,16 @@ class TVGuidedVV:
         self.visual_set = set(self.pure_visual)
         self.previous = None
         self.layers = []
+        self._text_columns = {}
+
+    @cached_property
+    def text_positions(self):
+        return (~self.visual).nonzero().flatten()
+
+    def text_columns(self, device):
+        if device not in self._text_columns:
+            self._text_columns[device] = self.text_positions.to(device)
+        return self._text_columns[device]
 
     @property
     def enabled(self):
@@ -110,8 +122,11 @@ class TVLayer:
         self.dropped = set()
         self.token_drops = None
         if policy.token_percent is not None or policy.token_gate is not None:
-            self.token_kept = torch.zeros(len(policy.visual), dtype=torch.long, device=device)
-            self.token_eligible = torch.zeros_like(self.token_kept)
+            self.any_vote = policy.token_gate is not None and policy.token_drop_percent is None
+            dtype = torch.bool if self.any_vote else torch.long
+            self.token_kept = torch.zeros(len(policy.visual), dtype=dtype, device=device)
+            if not self.any_vote:
+                self.token_eligible = torch.zeros_like(self.token_kept)
             self.token_drops = torch.zeros_like(policy.visual)
             if policy.replay is not None:
                 positions = policy.replay.get(layer)
@@ -178,25 +193,31 @@ class TVLayer:
         if self.policy.random_drop:
             return
         length = len(self.policy.visual)
-        text = ~self.policy.visual[start:start + score_tiles.shape[-3]]
-        if not text.any():
+        text = self.policy.text_rows[start // self.policy.tile_size].nonzero().flatten()
+        if not text.numel():
             return
-        scores = score_tiles[0, :, text.to(score_tiles.device)]
+        text = text.to(score_tiles.device)
+        scores = score_tiles[0].index_select(1, text)
         running = scores.amax(-1).cummax(-1).values
         valid = torch.isfinite(scores)
         if mask is not None and mask.dtype != torch.bool:
-            present = (mask[0] > torch.finfo(mask.dtype).min).expand_as(score_tiles[0].flatten(-2))
-            present = present[:, text.to(scores.device)]
+            present = (mask[0] > torch.finfo(mask.dtype).min).expand_as(score_tiles[0].flatten(-2)[..., :length])
+            present = present.index_select(1, text)
             pad = -length % self.policy.tile_size
             valid &= torch.nn.functional.pad(present, (0, pad)).unflatten(-1, (-1, self.policy.tile_size))
-        eligible = valid.flatten(-2)[..., :length]
         kept = (valid & (scores - running.unsqueeze(-1) >= cutoff)).flatten(-2)[..., :length]
-        self.token_eligible += eligible.sum(dim=(0, 1))
-        self.token_kept += kept.sum(dim=(0, 1))
+        if self.any_vote:
+            self.token_kept |= kept.any(dim=(0, 1))
+        else:
+            self.token_eligible += valid.flatten(-2)[..., :length].sum(dim=(0, 1))
+            self.token_kept += kept.sum(dim=(0, 1))
 
     def finish(self):
         if self.token_drops is not None:
             policy = self.policy
+            if self.any_vote and not policy.collect_counts:
+                policy.previous = dict(layer=self.layer, token_had_vote=self.token_kept.cpu())
+                return
             visual_tokens = int(policy.visual.sum())
             dropped_tokens = int(self.token_drops.sum())
             vv_pairs = visual_tokens ** 2 if self.full_vv else visual_tokens * (visual_tokens + 1) // 2
@@ -217,8 +238,8 @@ class TVLayer:
                 record["visual_query_tokens_gateable"] = visual_tokens if self.can_gate_tokens else 0
             if policy.random_drop:
                 policy.previous = record
-            elif policy.token_gate is not None and policy.token_drop_percent is None:
-                policy.previous = dict(record, token_had_vote=(self.token_kept > 0).cpu())
+            elif self.any_vote:
+                policy.previous = dict(record, token_had_vote=self.token_kept.cpu())
             else:
                 relevance = torch.where(self.token_eligible > 0,
                                         self.token_kept / self.token_eligible, -1.).tolist()

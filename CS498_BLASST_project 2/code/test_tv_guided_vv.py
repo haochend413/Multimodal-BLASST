@@ -258,3 +258,28 @@ def test_prefill_tile_size_changes_both_axes_and_preserves_decode_tiles(monkeypa
 
         ba.blasst_attention_forward(module, q[:, :, :1], q, q, None)
         assert ba.STATE["phase_stats"]["decode"]["causal"] == 3
+
+
+def test_any_vote_handles_partial_tiles_with_an_additive_mask(monkeypatch):
+    visual = torch.tensor([False, True, True, False, True, True, False])
+    q = torch.ones(1, 2, len(visual), 1)
+    k = torch.tensor([1., 8., 0., 1., 8., 0., 1.]).view(1, 1, -1, 1).expand_as(q)
+    allowed = torch.ones(1, 1, len(visual), len(visual), dtype=torch.bool)
+    allowed[..., 2] = False
+    additive = torch.zeros_like(allowed, dtype=q.dtype).masked_fill(~allowed, torch.finfo(q.dtype).min)
+    monkeypatch.setitem(ba.STATE, "collect_stats", False)
+    monkeypatch.setitem(ba.STATE, "ln_lam", math.log(.9))
+    results = []
+    for mask, counts in ((allowed, True), (additive, True), (additive, False)):
+        policy = TVGuidedVV(visual, 2, None, token_gate="vv", collect_counts=counts)
+        monkeypatch.setitem(ba.STATE, "tv_guided_vv", policy)
+        results.append([
+            ba.blasst_attention_forward(SimpleNamespace(layer_idx=layer), q, k, k, mask, scaling=1.)[0]
+            for layer in range(2)
+        ])
+        assert not policy.previous["token_had_vote"][2]
+        if not counts:
+            assert not policy.layers
+    for outputs in results[1:]:
+        for expected, output in zip(results[0], outputs):
+            torch.testing.assert_close(output, expected, atol=0, rtol=0)

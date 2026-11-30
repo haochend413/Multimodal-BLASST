@@ -1,6 +1,7 @@
 """Use prefill text-to-vision links to select visual keys during decode."""
 from collections import Counter
 from decimal import Decimal
+from functools import cached_property
 from random import Random
 
 import torch
@@ -19,7 +20,7 @@ class DecodeVisualLinks:
     """Own per-prompt boolean masks indexed by layer, head, position, and visual tile."""
 
     def __init__(self, visual, tile_size, *, extend_history=False, budgets=None, collect_counts=True,
-                 drop_percent=None, random_drop=False, drop_seed="", first_decode_layer=0):
+                 drop_percent=None, random_drop=False, drop_seed="", first_decode_layer=0, decode_capacity=0):
         self.visual = visual.bool().cpu()
         self.tile_size = tile_size
         self.extend_history = extend_history
@@ -28,6 +29,7 @@ class DecodeVisualLinks:
         self.collect_counts = collect_counts
         self.random_drop = random_drop
         self.drop_seed = drop_seed
+        self.decode_capacity = decode_capacity
         self.drop_counts = None
         if drop_percent is not None:
             numerator, denominator = Decimal(str(drop_percent)).as_integer_ratio()
@@ -36,36 +38,57 @@ class DecodeVisualLinks:
                 for count in range(int(self.visual.sum()) + 1)
             ])
         self.layers = {}
+        self.history_storage = {}
+        self.geometry = {}
+        self.position_cache = {}
         self.counts = Counter(dict.fromkeys(DECODE_LINK_COUNTS, 0))
         if extend_history:
             self.counts.update(dict.fromkeys(DECODE_HISTORY_COUNTS, 0))
 
-    def start_layer(self, layer, heads, device):
-        visual = self.visual.to(device)
-        visual_positions = visual.nonzero().flatten()
-        visual_tile_ids, visual_tile_columns = torch.unique(
-            visual_positions // self.tile_size, return_inverse=True
-        )
-        self.layers[layer] = (
-            torch.zeros(heads, len(visual), len(visual_tile_ids), dtype=torch.bool, device=device),
-            torch.zeros(heads, len(visual), dtype=torch.bool, device=device),
-            visual_positions, visual_tile_ids, visual_tile_columns,
-        )
+    @cached_property
+    def prompt_geometry(self):
+        positions = self.visual.nonzero().flatten()
+        tiles, columns = torch.unique(positions // self.tile_size, return_inverse=True)
+        text = (~self.visual).nonzero().flatten()
+        return self.visual, positions, tiles, columns, text
 
-    def record(self, layer, start, tiles, ln_lambda, mask):
+    @cached_property
+    def all_visual_chunks(self):
+        return tuple(bool(chunk.all()) for chunk in self.visual.split(self.tile_size))
+
+    def start_layer(self, layer, heads, device):
+        device = torch.device(device)
+        if device not in self.geometry:
+            self.geometry[device] = tuple(item.to(device) for item in self.prompt_geometry)
+        visual, visual_positions, visual_tiles, visual_columns, _ = self.geometry[device]
+        length = len(visual)
+        capacity = length + (self.decode_capacity if self.extend_history else 0)
+        links = torch.zeros(heads, capacity, len(visual_tiles), dtype=torch.bool, device=device)
+        history = torch.zeros(heads, capacity, dtype=torch.bool, device=device)
+        if self.extend_history:
+            self.history_storage[layer] = links, history
+        self.layers[layer] = links[:, :length], history[:, :length], visual_positions, visual_tiles, visual_columns
+
+    def record(self, layer, start, tiles, ln_lambda, mask, *, tile_max=None):
         links, history, _, visual_tiles, _ = self.layers[layer]
+        rows = tiles.shape[-3]
+        if start % self.tile_size == 0 and rows == min(self.tile_size, len(self.visual) - start):
+            if self.all_visual_chunks[start // self.tile_size]:
+                return
         scores = tiles[0].flatten(-2)
         length = len(self.visual)
-        visual = self.visual.to(scores.device)
+        visual = self.geometry[scores.device][0]
         if mask is not None and mask.dtype != torch.bool:
             unmasked = mask[0] > torch.finfo(mask.dtype).min
             scores = scores[..., :length].masked_fill(~unmasked, -torch.inf)
             tiles = torch.nn.functional.pad(scores, (0, -length % self.tile_size), value=-torch.inf)
             tiles = tiles.unflatten(-1, (-1, self.tile_size)).unsqueeze(0)
+            tile_max = None
         visual_scores = scores[..., :length].masked_fill(~visual, -torch.inf)
         padded = torch.nn.functional.pad(visual_scores, (0, -length % self.tile_size), value=-torch.inf)
         visual_max = padded.unflatten(-1, (-1, self.tile_size)).amax(-1).index_select(-1, visual_tiles)
-        running = tiles[0].amax(-1).cummax(-1).values.index_select(-1, visual_tiles)
+        maxima = tiles[0].amax(-1) if tile_max is None else tile_max[0]
+        running = maxima.cummax(-1).values.index_select(-1, visual_tiles)
         valid = torch.isfinite(visual_max) & ~visual[start:start + scores.shape[-2], None]
         end = start + scores.shape[-2]
         links[:, start:end] = valid & (visual_max - running >= ln_lambda)
@@ -91,7 +114,7 @@ class DecodeVisualLinks:
         selected = torch.arange(allowed.shape[1], device=device) < keep[:, None]
         return torch.zeros_like(allowed).scatter_(1, ranked, selected)
 
-    def decode(self, layer, query, key, value, mask, scaling, ln_lambda, score_tiles):
+    def decode(self, layer, query, key, value, mask, scaling, ln_lambda, score_tiles, *, return_skip=True):
         """Return one joint attention output and the physical-tile skip mask."""
         heads, length = query.shape[1], key.shape[-2]
         device = query.device
@@ -100,35 +123,40 @@ class DecodeVisualLinks:
         history_length = history.shape[1]
         if self.extend_history and history_length != length - 1:
             raise ValueError("Growing decode links require a sequential, append-only KV cache")
-        visual_positions = visual_positions.to(device)
-        positions = torch.arange(length, device=device)
-        is_visual = torch.zeros(length, dtype=torch.bool, device=device)
-        is_visual[visual_positions] = True
-        text_positions = positions[~is_visual]
+        cached = self.position_cache.get(device)
+        if cached is None or cached[0] != length:
+            text = self.geometry[device][-1]
+            generated = torch.arange(prompt_length, length, device=device)
+            text_positions = torch.cat((text, generated))
+            position_tiles = torch.arange(length, device=device) // self.tile_size
+            self.position_cache[device] = length, text_positions, position_tiles
+        else:
+            _, text_positions, position_tiles = cached
         q = query[0].float()
         k = key[0]
         text_scores = (q @ k.index_select(-2, text_positions).float().transpose(-1, -2)).squeeze(1) * scaling
 
         if mask is None:
-            allowed = torch.ones(heads, length, dtype=torch.bool, device=device)
+            allowed = torch.ones(1, length, dtype=torch.bool, device=device).expand(heads, -1)
         else:
             mask = mask.expand(1, heads, 1, length)[0, :, 0]
             allowed = mask if mask.dtype == torch.bool else mask > torch.finfo(mask.dtype).min
 
         def apply_mask(scores, head_indices, key_indices):
-            if mask is not None and mask.dtype != torch.bool:
+            if mask is None:
+                return scores
+            if mask.dtype != torch.bool:
                 scores = scores + mask[head_indices, key_indices].float()
             return scores.masked_fill(~allowed[head_indices, key_indices], -torch.inf)
 
         head_ids = torch.arange(heads, device=device)
         text_scores = apply_mask(text_scores, head_ids[:, None], text_positions)
         full = q.new_full((heads, length), -torch.inf)
-        full[:, text_positions] = text_scores
-        allowed_positions = torch.ones_like(positions, dtype=torch.bool)
-        text_tiles = score_tiles(full, allowed_positions)
+        full.index_copy_(1, text_positions, text_scores)
+        text_tiles = score_tiles(full, None)
         text_max = text_tiles.amax(-1)
         text_kept = torch.isfinite(text_max) & (row_tile_margins(text_max) >= ln_lambda)
-        kept_keys = text_kept[:, positions // self.tile_size] & torch.isfinite(full)
+        kept_keys = text_kept.index_select(1, position_tiles) & torch.isfinite(full)
         usable = kept_keys[:, :history_length] & history
         visual_allowed = allowed[:, visual_positions]
         if self.drop_counts is None:
@@ -151,22 +179,21 @@ class DecodeVisualLinks:
         visual_scores = (q[visual_heads] * k[visual_heads, columns].float().unsqueeze(1)).sum(-1).squeeze(1) * scaling
         full[visual_heads, columns] = apply_mask(visual_scores, visual_heads, columns)
 
-        full_tiles = score_tiles(full, allowed_positions)
+        full_tiles = score_tiles(full, None)
         ordinary_keep = row_tile_margins(full_tiles.amax(-1)) >= ln_lambda
         if self.drop_counts is None:
             visual_kept = compute & (~fallback[:, None] | ordinary_keep[:, visual_tiles[visual_columns]])
             kept_keys[:, visual_positions] = visual_kept
         else:
             # Apply ordinary BLASST to the joint scores after budgeting visual QK.
-            kept_keys = ordinary_keep[:, positions // self.tile_size] & torch.isfinite(full)
+            kept_keys = ordinary_keep.index_select(1, position_tiles) & torch.isfinite(full)
             visual_kept = kept_keys[:, visual_positions]
         scores = full.masked_fill(~kept_keys, -torch.inf)
         # Masked rows contribute zero, as in SDPA.
         probs = torch.softmax(scores, dim=-1).nan_to_num().unsqueeze(1)
         output = probs.to(value.dtype) @ value[0]
 
-        pair_tiles = score_tiles(scores, allowed_positions)
-        skip = ~torch.isfinite(pair_tiles.amax(-1))
+        skip = ~torch.isfinite(score_tiles(scores, None).amax(-1)) if return_skip else None
         flags = [visual_allowed, compute] if self.collect_counts else []
         if self.extend_history:
             flags.append(visual_kept & torch.isfinite(full[:, visual_positions]))
@@ -183,10 +210,16 @@ class DecodeVisualLinks:
             ))))
         if self.extend_history:
             # Save the final visual decisions at this query's KV-cache position.
-            current_links = tile_flags[-1].bool()
+            link_store, history_store = self.history_storage[layer]
+            if length > history_store.shape[1]:
+                extra = max(16, history_store.shape[1] - prompt_length)
+                link_store = torch.nn.functional.pad(links, (0, 0, 0, extra))
+                history_store = torch.nn.functional.pad(history, (0, extra))
+                self.history_storage[layer] = link_store, history_store
+            link_store[:, history_length] = tile_flags[-1]
+            history_store[:, history_length] = visual_allowed.any(-1)
             self.layers[layer] = (
-                torch.cat((links, current_links.unsqueeze(1)), dim=1),
-                torch.cat((history, visual_allowed.any(-1, keepdim=True)), dim=1),
+                link_store[:, :length], history_store[:, :length],
                 visual_positions, visual_tiles, visual_columns,
             )
             if self.collect_counts:
