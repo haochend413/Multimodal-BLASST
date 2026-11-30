@@ -20,7 +20,8 @@ import blasst_attn as ba
 from answer_benchmarks import ANSWER_BENCHMARKS, VQAV2
 from binary_tv_pipeline import BinaryTVPipeline
 from binary_phase_controls import (
-    DecodeBudgets, case_rng, latency_summary, modelopt_attention, random_prefill_gate, timed_generation,
+    DecodeBudgets, case_rng, compare_guided_backends, latency_summary, modelopt_attention,
+    random_prefill_gate, timed_generation,
 )
 from decode_visual_links import DecodeVisualLinks
 from jl_blasst import JLPrecheck, JLStudy, ProjectedJLStudy, VISUAL_KEY_QUERY_SPLIT
@@ -262,10 +263,10 @@ def _default_output(args, manifest_sha256):
     elif args.combined_only:
         if args.time_modelopt:
             parts.extend(("combined-modelopt-timing", f"new{args.decode_tokens}"))
-            if args.guided_backend != "torch":
-                parts.append(args.guided_backend)
         else:
             parts.extend(("combined-mask", f"seed{args.random_seed}"))
+        if args.guided_backend != "torch":
+            parts.append(args.guided_backend)
     elif args.decode_tv_drop_sweep:
         rates = "_".join(f"{rate:g}" for rate in args.decode_tv_drop_sweep)
         parts.extend(("decode-tv", f"drop{rates[:24]}", f"seed{args.random_seed}"))
@@ -358,7 +359,7 @@ def main() -> None:
     parser.add_argument("--time-modelopt", action="store_true",
                         help="benchmark fixed-length generation against ModelOpt's PyTorch simulator")
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
-                        help="guided attention backend for the combined ModelOpt timing run")
+                        help="backend for combined accuracy or ModelOpt timing")
     parser.add_argument("--vqa-accuracy", "--score-answers", action="store_true",
                         help="score paired predictions using the selected benchmark's metric")
     parser.add_argument("--matched-region-study", action="store_true",
@@ -425,8 +426,8 @@ def main() -> None:
     binary_study = args.binary_tv_pipeline or args.binary_tv_phase_study or args.binary_tv_prefill_diagnostics
     if args.combined_only and not args.binary_mask_study:
         parser.error("--combined-only requires --binary-mask-study")
-    if args.guided_backend == "triton" and not (args.combined_only and args.time_modelopt):
-        parser.error("--guided-backend triton requires --binary-mask-study --combined-only --time-modelopt")
+    if args.guided_backend == "triton" and not args.combined_only:
+        parser.error("--guided-backend triton requires --binary-mask-study --combined-only")
     args.matched_random |= args.combined_only and not args.time_modelopt
     if (args.matched_random or args.time_modelopt) and not args.binary_mask_study:
         parser.error("--matched-random and --time-modelopt require --binary-mask-study")
@@ -829,6 +830,8 @@ def _run_tv_vv_sweep(args, parser, samples):
     elif combined_only:
         variants = ([("modelopt_simulator", None), ("combined_binary", "combined")] if timing else
                     [("baseline", None), ("combined_binary", "combined"), ("combined_binary_random", "combined")])
+        if use_triton and not timing:
+            variants.insert(1, ("combined_binary_torch", "combined"))
     elif mask_study:
         variants.extend((("prefill_binary", "prefill"), ("decode_binary", "decode"),
                          ("combined_binary", "combined")))
@@ -903,6 +906,12 @@ def _run_tv_vv_sweep(args, parser, samples):
                     "baseline": "Original BLASST", "combined_binary": "Guided prefill and decode",
                     "combined_binary_random": "Matched random prefill and decode",
                 }
+                if use_triton:
+                    report["variant_labels"].update(
+                        combined_binary_torch="Guided prefill and decode (PyTorch)",
+                        combined_binary="Guided prefill and decode (Triton)",
+                        combined_binary_random="Matched random prefill and decode (Triton)",
+                    )
         if matched_random:
             report["random_seed"] = args.random_seed
             if not combined_only:
@@ -918,13 +927,16 @@ def _run_tv_vv_sweep(args, parser, samples):
                                     torch=torch.__version__, modelopt=version("nvidia-modelopt"))
             if combined_only:
                 report["timing"]["arm_order"] = "alternating by request"
-            if use_triton:
-                try:
-                    import triton
-                except ImportError as error:
-                    parser.error(f"--guided-backend triton needs CUDA Triton ({error})")
+        if use_triton:
+            try:
+                import triton
+            except ImportError as error:
+                parser.error(f"--guided-backend triton needs CUDA Triton ({error})")
+            if timing:
                 report["timing"].update(guided_backend="triton", triton=triton.__version__,
                                         warmup_on_each_prompt=True, warmup_requests_per_variant=len(samples))
+            else:
+                report.update(guided_backend="triton", triton_version=triton.__version__)
     elif diagnostics:
         report["binary_tv_pipeline"] = True
         report["binary_tv_prefill_diagnostics"] = True
@@ -1023,6 +1035,9 @@ def _run_tv_vv_sweep(args, parser, samples):
                 run.token_gate = "vv" if prefill else None
                 run.pipeline_decode_links = decode
                 run.use_modelopt = name == "modelopt_simulator"
+                if use_triton and name in ("baseline", "combined_binary_torch"):
+                    run.guided_backend = "torch"
+                run.compare_guided_backends = use_triton and not timing and name in ("combined_binary", "combined_binary_torch")
                 run.decode_budgets = None
                 if matched_random and not name.endswith("_random") and decode:
                     run.decode_budgets = DecodeBudgets()
@@ -1058,6 +1073,8 @@ def _run_tv_vv_sweep(args, parser, samples):
                 trace.update(metadata.get("timing", {}))
                 if matched_random and value and not name.endswith("_random"):
                     guided_traces[name] = metadata
+                if run.compare_guided_backends and name == "combined_binary":
+                    trace.update(compare_guided_backends(guided_traces["combined_binary_torch"], metadata))
                 if name.endswith("_random") and run.gate_replay is not None:
                     trace["random_prefill_rows_reassigned"] = sum(
                         len(set(dropped) - set(guided["prefill_gate"][layer]))
@@ -1099,7 +1116,7 @@ def _run_tv_vv_sweep(args, parser, samples):
             result = dict(answer=answer, **trace)
             if "generated_tokens" in metadata:
                 result["generated_tokens"] = metadata["generated_tokens"]
-            for phase in measured_phases:
+            for phase in measured_phases if getattr(run, "guided_backend", "torch") != "triton" else ():
                 after = ba.STATE["phase_stats"].get(phase, {})
                 result[f"{phase}_tiles"] = after.get("causal", 0) - before[phase].get("causal", 0)
                 result[f"{phase}_tiles_skipped"] = after.get("skipped", 0) - before[phase].get("skipped", 0)
@@ -1312,6 +1329,8 @@ def _attach_study(args, recorder, num_model_layers=None):
 
             ba.STATE["qkv_hook"] = TritonGuidedAttention(
                 recorder.visual, num_model_layers, args.decode_tokens, args.lam, args.decode_lambda or args.lam,
+                audit=not args.time_modelopt, prefill_replay=args.gate_replay,
+                decode_replay=args.decode_budgets if args.gate_replay is not None else None,
             )
             return None
         if args.token_gate:
@@ -1523,6 +1542,11 @@ def _collect(args, parser, benchmark, sample_id, score_stream: BinaryIO | None) 
     if getattr(args, "binary_mask_study", False) or getattr(args, "decode_key_match_study", False):
         metadata["timing"] = timing
         if args.time_modelopt:
+            return metadata
+        if getattr(args, "compare_guided_backends", False):
+            metadata["generated_token_ids"] = generated[0, length:].tolist()
+        if getattr(args, "guided_backend", "torch") == "triton":
+            metadata.update(ba.STATE["qkv_hook"].audit_result())
             return metadata
         if (policy := ba.STATE["tv_guided_vv"]) is not None:
             metadata["tv_guided_vv"] = {

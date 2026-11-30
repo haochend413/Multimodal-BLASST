@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from binary_phase_controls import DecodeBudgets
+
 
 TILE = 128
 MAX_TILES = 64
@@ -22,11 +24,11 @@ def _max(a, b):
 
 
 @triton.jit
-def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask,
+def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask, Audit,
              N, qh, qs, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN,
              HEADS: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
              CAPACITY: tl.constexpr, FIRST: tl.constexpr, MASK_KIND: tl.constexpr,
-             B: tl.constexpr):
+             B: tl.constexpr, AUDIT: tl.constexpr, REPLAY: tl.constexpr):
     head = tl.program_id(0)
     q_tile = tl.program_id(1)
     kv_head = head // GROUP
@@ -46,6 +48,7 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask,
     numerator = tl.full((B, D), 0, tl.float32)
     history = tl.full((B,), 0, tl.uint64)
     seen = tl.full((B,), False, tl.int1)
+    bypassed = tl.full((), 0, tl.int32)
 
     # As in ModelOpt, retain Q on chip and update the softmax as each K/V tile streams past.
     for tile in range(q_tile + 1):
@@ -73,8 +76,9 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask,
             if has_text & (kind != 0):
                 text_to_visual = q_text[:, None] & k_visual[None, :] & (scores > float("-inf"))
                 retains_key = text_to_visual & (scores - safe_max[:, None] >= LOG_LAMBDA)
-                key_vote = tl.max(retains_key.to(tl.int32), 0)
-                tl.atomic_or(Votes + col, 1, (col < N) & (key_vote != 0), sem="relaxed")
+                if not REPLAY:
+                    key_vote = tl.max(retains_key.to(tl.int32), 0)
+                    tl.atomic_or(Votes + col, 1, (col < N) & (key_vote != 0), sem="relaxed")
                 history |= tl.where(tl.max(retains_key.to(tl.int32), 1) != 0,
                                     tl.full((), 1, tl.uint64) << tile, 0)
                 seen |= tl.max(text_to_visual.to(tl.int32), 1) != 0
@@ -87,10 +91,14 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask,
                 numerator = tl.dot(p.to(v.dtype), v, numerator * alpha[:, None])
                 denominator = denominator * alpha + tl.sum(p, 1)
             maximum = updated_max
+        elif AUDIT:
+            bypassed += 1
     result = numerator / tl.where(denominator > 0, denominator, 1.0)[:, None]
     tl.store(Out + (row[:, None] * HEADS + head) * D + dims[None, :], result, row[:, None] < N)
     tl.store(Links + head * CAPACITY + row, history, row < N)
     tl.store(Seen + head * CAPACITY + row, seen, row < N)
+    if AUDIT:
+        tl.store(Audit + head * tl.num_programs(1) + q_tile, bypassed)
 
 
 @triton.jit
@@ -123,10 +131,12 @@ def _decode_text(Q, K, Scores, Visual, Kinds, Mask, N, PROMPT, qh, kh, ks, mh, m
 
 
 @triton.jit
-def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask,
+def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask, RandomKeys, RandomFallback,
+                   Audit, Widths,
                    N, PROMPT, qh, kh, ks, vh, vs, mh, mk, SCALE, LOG_LAMBDA, MASK_MIN,
                    GROUP: tl.constexpr, D: tl.constexpr, CAPACITY: tl.constexpr,
-                   MASK_KIND: tl.constexpr, B: tl.constexpr, SCAN: tl.constexpr):
+                   MASK_KIND: tl.constexpr, B: tl.constexpr, SCAN: tl.constexpr,
+                   AUDIT: tl.constexpr, REPLAY: tl.constexpr, PROMPT_TILES: tl.constexpr):
     head = tl.program_id(0)
     kv_head = head // GROUP
     positions = tl.arange(0, SCAN)
@@ -137,12 +147,16 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask,
     text_kept = (tile_max > float("-inf")) & (tile_max - running >= LOG_LAMBDA)
     cutoff_bits = tl.full((), 1, tl.uint64) << tiles
     text_mask = tl.reduce(tl.where(text_kept, cutoff_bits, 0), 0, _or)
-    use_history = (positions < N - 1) & (text > float("-inf"))
-    use_history &= ((text_mask >> (positions // B)) & 1) != 0
-    seen = tl.load(Seen + head * CAPACITY + positions, use_history, 0)
-    links = tl.load(Links + head * CAPACITY + positions, use_history & seen, 0).to(tl.uint64)
-    wanted = tl.reduce(links, 0, _or)
-    fallback = tl.max(seen.to(tl.int32), 0) == 0
+    wanted = tl.full((), 0, tl.uint64)
+    if REPLAY:
+        fallback = tl.load(RandomFallback + head)
+    else:
+        use_history = (positions < N - 1) & (text > float("-inf"))
+        use_history &= ((text_mask >> (positions // B)) & 1) != 0
+        seen = tl.load(Seen + head * CAPACITY + positions, use_history, 0)
+        links = tl.load(Links + head * CAPACITY + positions, use_history & seen, 0).to(tl.uint64)
+        wanted = tl.reduce(links, 0, _or)
+        fallback = tl.max(seen.to(tl.int32), 0) == 0
 
     lane = tl.arange(0, B)
     dims = tl.arange(0, D)
@@ -153,6 +167,9 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask,
     numerator = tl.full((D,), 0, tl.float32)
     current_links = tl.full((), 0, tl.uint64)
     current_seen = tl.full((), False, tl.int1)
+    computed_bits = tl.full((), 0, tl.uint64)
+    computed_keys = tl.full((), 0, tl.int32)
+    computed_tiles = tl.full((), 0, tl.int32)
     for tile in range(tl.cdiv(N, B)):
         col = tile * B + lane
         bit = tl.full((), 1, tl.uint64) << tile
@@ -167,14 +184,27 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask,
                     visual_allowed &= mask
                 else:
                     visual_allowed &= mask > MASK_MIN
-            current_seen |= tl.max(visual_allowed.to(tl.int32), 0) != 0
-            if fallback | ((wanted & bit) != 0):
+            has_visual = tl.max(visual_allowed.to(tl.int32), 0) != 0
+            current_seen |= has_visual
+            compute = visual_allowed
+            if REPLAY:
+                compute &= tl.load(RandomKeys + head * PROMPT + col, col < PROMPT, 0)
+                execute = tl.max(compute.to(tl.int32), 0) != 0
+            else:
+                execute = has_visual & (fallback | ((wanted & bit) != 0))
+            if AUDIT:
+                tl.store(Widths + head * PROMPT_TILES + tile, tl.sum(visual_allowed.to(tl.int32), 0))
+            if execute:
                 k = tl.load(K + kv_head * kh + col[:, None] * ks + dims[None, :],
-                            visual_allowed[:, None], 0).to(tl.float32)
+                            compute[:, None], 0).to(tl.float32)
                 visual_scores = tl.sum(k * q[None, :], 1) * SCALE
                 if MASK_KIND == 2:
                     visual_scores += mask.to(tl.float32)
-                visual_scores = tl.where(visual_allowed, visual_scores, float("-inf"))
+                visual_scores = tl.where(compute, visual_scores, float("-inf"))
+                if AUDIT:
+                    computed_bits |= bit
+                    computed_keys += tl.sum(compute.to(tl.int32), 0)
+                    computed_tiles += 1
         local_max = tl.max(tl.maximum(text_scores, visual_scores), 0)
         joint_max = tl.maximum(joint_max, local_max)
         # With history, visual tiles use the link mask. The joint BLASST
@@ -197,6 +227,11 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask,
     tl.store(Out + head * D + dims, numerator / tl.where(denominator > 0, denominator, 1.0))
     tl.store(Links + head * CAPACITY + N - 1, current_links)
     tl.store(Seen + head * CAPACITY + N - 1, current_seen)
+    if AUDIT:
+        tl.store(Audit + head * 4, computed_bits)
+        tl.store(Audit + head * 4 + 1, fallback)
+        tl.store(Audit + head * 4 + 2, computed_keys)
+        tl.store(Audit + head * 4 + 3, computed_tiles)
 
 
 def _mask_arguments(mask, query, length):
@@ -215,7 +250,8 @@ def _mask_arguments(mask, query, length):
 class TritonGuidedAttention:
     """One prompt's packed link history and layer-to-layer visual row votes."""
 
-    def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda):
+    def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
+                 *, audit=False, prefill_replay=None, decode_replay=None):
         self.visual = visual
         self.prompt = len(visual)
         self.max_length = self.prompt + decode_tokens - 1
@@ -224,6 +260,9 @@ class TritonGuidedAttention:
         self.capacity = triton.next_power_of_2(max(TILE, self.max_length))
         self.lengths = [0] * layers
         self.lambdas = math.log(prefill_lambda), math.log(decode_lambda)
+        self.audit = audit
+        self.prefill_replay = prefill_replay
+        self.decode_replay = decode_replay
 
     def _initialize(self, query):
         device = query.device
@@ -234,10 +273,95 @@ class TritonGuidedAttention:
         self.kinds = ((counts > 0).int() + (counts == sizes).int()).to(device)
         heads = query.shape[1]
         self.votes = torch.zeros((len(self.lengths) + 1, self.prompt), device=device, dtype=torch.int32).unbind(0)
+        if self.prefill_replay is not None:
+            keep = torch.ones((len(self.lengths), self.prompt), dtype=torch.int32)
+            for layer, dropped in self.prefill_replay.items():
+                keep[layer, dropped] = 0
+            self.replay_votes = keep.to(device).unbind(0)
         shape = (len(self.lengths), heads, self.capacity)
         self.links = torch.empty(shape, device=device, dtype=torch.int64).unbind(0)
         self.seen = torch.empty(shape, device=device, dtype=torch.bool).unbind(0)
         self.scores = torch.empty((heads, self.capacity), device=device, dtype=torch.float32)
+        if self.audit:
+            layers = len(self.lengths)
+            steps = self.max_length - self.prompt
+            tiles = triton.cdiv(self.prompt, TILE)
+            self.prefill_audit = torch.empty((layers, heads, tiles), dtype=torch.int32, device=device)
+            self.decode_audit = torch.empty((layers, steps, heads, 4), dtype=torch.int64, device=device)
+            self.widths = torch.zeros((layers, steps, heads, tiles), dtype=torch.int16, device=device)
+            self.visual_positions = self.visual.nonzero().flatten()
+            self.visual_tiles, self.visual_columns = torch.unique(self.visual_positions // TILE, return_inverse=True)
+            if self.decode_replay is not None:
+                self.replay_positions = self.visual_positions.to(device)
+                self.replay_columns = self.visual_columns.to(device)
+                self.replay_keys = torch.zeros((heads, self.prompt), dtype=torch.bool, device=device)
+                self.replay_tile_shape = torch.empty((heads, len(self.visual_tiles)), dtype=torch.bool, device=device)
+                self.replay_expected_counts = torch.empty((layers, steps, heads), dtype=torch.int32, device=device)
+
+    def _random_decode_keys(self, layer, step, mask, mask_min, mask_kind):
+        heads = self.replay_keys.shape[0]
+        if mask_kind:
+            visible = mask[0, :, -1].index_select(1, self.replay_positions).expand(heads, -1)
+            if mask_kind == 2:
+                visible = visible > mask_min
+        else:
+            visible = torch.ones((heads, len(self.visual_positions)), dtype=torch.bool, device=self.replay_keys.device)
+        keys, fallback = self.decode_replay.select_keys(
+            layer, visible, self.replay_columns, self.replay_tile_shape, None,
+        )
+        self.replay_keys.index_copy_(1, self.replay_positions, keys)
+        self.replay_expected_counts[layer, step] = keys.sum(1)
+        return self.replay_keys, fallback
+
+    def audit_result(self):
+        """Return skip counters and the exact guided budgets for the random arm."""
+        drops = self.prefill_replay
+        positions = self.visual_positions.tolist()
+        if drops is None:
+            voted = torch.stack(self.votes[1:-1]).cpu() if len(self.lengths) > 1 else []
+            drops = {0: []}
+            drops.update({layer: (self.visual & ~row.bool()).nonzero().flatten().tolist()
+                          for layer, row in enumerate(voted, start=1)})
+        ranks = {position: rank for rank, position in enumerate(positions, start=1)}
+        _, heads, tiles = self.prefill_audit.shape
+        vv_pairs = len(positions) * (len(positions) + 1) // 2
+        prefill = dict(
+            visual_query_tokens=len(positions) * len(self.lengths),
+            visual_query_tokens_gateable=len(positions) * (len(self.lengths) - 1),
+            visual_query_tokens_selected=len(positions) * len(self.lengths) - sum(map(len, drops.values())),
+            vv_pairs=vv_pairs * len(self.lengths),
+            vv_pairs_bypassed=sum(ranks[position] for rows in drops.values() for position in rows),
+            triton_prefill_qk_tiles=tiles * (tiles + 1) // 2 * len(self.lengths) * heads,
+            triton_prefill_qk_tiles_bypassed=int(self.prefill_audit.sum()),
+        )
+        steps = self.lengths[0] - self.prompt
+        observed = self.decode_audit[:, :steps].cpu()
+        widths = self.widths[:, :steps, :, self.visual_tiles.to(self.widths.device)].cpu()
+        computed = observed[..., 2]
+        budgets = self.decode_replay
+        if budgets is None:
+            packed = observed[..., 0]
+            chosen = (packed[..., None] >> self.visual_tiles & 1).bool()
+            if not torch.equal((widths * chosen).sum(-1), computed):
+                raise RuntimeError("Triton guided decode audit found inconsistent visual key counts")
+            budgets = DecodeBudgets()
+            for layer in range(len(self.lengths)):
+                budgets.steps[layer] = list(zip(widths[layer].tolist(), chosen[layer].tolist(),
+                                                observed[layer, ..., 1].bool().tolist()))
+        elif not torch.equal(self.replay_expected_counts[:, :steps].cpu(), computed):
+            raise RuntimeError("Triton random decode did not compute the requested visual key budget")
+        visible = int(widths.sum())
+        eligible_tiles = int((widths > 0).sum())
+        decode = dict(
+            decode_head_steps=computed.numel(),
+            decode_link_fallback_heads=int(observed[..., 1].sum()),
+            decode_visual_tiles=eligible_tiles,
+            decode_visual_tiles_bypassed=eligible_tiles - int(observed[..., 3].sum()),
+            decode_visual_keys=visible,
+            decode_visual_keys_bypassed=visible - int(computed.sum()),
+        )
+        return dict(tv_guided_vv=prefill, decode_visual_links=decode, visual_positions=positions,
+                    prefill_gate=drops, decode_budgets=budgets)
 
     def __call__(self, *, layer, phase, query, key, value, attention_mask, scaling):
         if not ((query.is_cuda or triton.knobs.runtime.interpret)
@@ -258,15 +382,22 @@ class TritonGuidedAttention:
                 raise ValueError("Triton guided attention requires one full, sequential prefill")
             if layer == 0:
                 self._initialize(query)
+            previous = self.replay_votes[layer] if self.prefill_replay is not None else self.votes[layer]
             _prefill[(heads, triton.cdiv(n, TILE))](
-                query, key, value, out, self.visual_gpu, self.kinds, self.votes[layer], self.votes[layer + 1],
-                self.links[layer], self.seen[layer], mask, n, *query.stride()[1:3], *key.stride()[1:3],
+                query, key, value, out, self.visual_gpu, self.kinds, previous, self.votes[layer + 1],
+                self.links[layer], self.seen[layer], mask, self.prefill_audit[layer] if self.audit else out,
+                n, *query.stride()[1:3], *key.stride()[1:3],
                 *value.stride()[1:3], mh, mq, mk, scaling, self.lambdas[0], mask_min,
-                heads, group, dim, self.capacity, layer == 0, mask_kind, TILE, num_warps=8,
+                heads, group, dim, self.capacity, layer == 0, mask_kind, TILE,
+                self.audit, self.prefill_replay is not None, num_warps=8,
             )
         else:
             if not self.prompt < n <= self.max_length or self.lengths[layer] != n - 1:
                 raise ValueError("Triton guided attention requires an append-only KV cache")
+            step = n - self.prompt - 1
+            random_keys, random_fallback = (out, out) if self.decode_replay is None else self._random_decode_keys(
+                layer, step, mask, mask_min, mask_kind,
+            )
             _decode_text[(heads, triton.cdiv(n, TILE))](
                 query, key, self.scores, self.visual_gpu, self.kinds, mask, n, self.prompt,
                 query.stride(1), *key.stride()[1:3], mh, mk, scaling, mask_min,
@@ -274,9 +405,13 @@ class TritonGuidedAttention:
             )
             _decode_attend[(heads,)](
                 query, key, value, self.scores, out, self.visual_gpu, self.kinds,
-                self.links[layer], self.seen[layer], mask, n, self.prompt, query.stride(1),
+                self.links[layer], self.seen[layer], mask, random_keys, random_fallback,
+                self.decode_audit[layer, step] if self.audit else out,
+                self.widths[layer, step] if self.audit else out,
+                n, self.prompt, query.stride(1),
                 *key.stride()[1:3], *value.stride()[1:3], mh, mk, scaling, self.lambdas[1], mask_min,
-                group, dim, self.capacity, mask_kind, TILE, triton.next_power_of_2(max(TILE, n)), num_warps=8,
+                group, dim, self.capacity, mask_kind, TILE, triton.next_power_of_2(max(TILE, n)),
+                self.audit, self.decode_replay is not None, triton.cdiv(self.prompt, TILE), num_warps=8,
             )
         self.lengths[layer] = n
         return out

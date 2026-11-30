@@ -144,6 +144,58 @@ def test_vizwiz_lf_combined_timing_only_runs_guided_and_modelopt(tmp_path, monke
     assert report["speedup_vs_modelopt"] == {"ttft_p50": 2, "tpot_p50": 3}
 
 
+def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_prefixes(tmp_path, monkeypatch):
+    image = tmp_path / "image.jpg"
+    image.touch()
+    manifest, output = tmp_path / "manifest.json", tmp_path / "accuracy.json"
+    sample = dict(id="1", image=str(image), text_before="", question="What is shown?",
+                  benchmark=dict(name="VizWiz-LF", question_id=1, question_text="What is shown?",
+                                 reference_answers=["A red light."]))
+    manifest.write_text(json.dumps(dict(schema="blasst-benchmark-manifest-v1", samples=[sample])))
+    monkeypatch.setattr(sys, "argv", [
+        "attention_study.py", "--benchmark", "vizwiz-lf", "--manifest", str(manifest),
+        "--binary-mask-study", "--combined-only", "--guided-backend", "triton",
+        "--lambda", "0.9", "--decode-lambda", "0.9", "--output", str(output),
+        "--vqa-shards", "1", "--vqa-shard-index", "0",
+    ])
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(__version__="test"))
+    monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
+    visited = []
+
+    def collect(args, *_):
+        visited.append((args.guided_backend, args.gate_replay is not None))
+        data = dict(answer="A red light.", generated_tokens=3)
+        budgets = args.decode_budgets
+        if budgets is None:
+            return data
+        if args.gate_replay is not None:
+            assert len(args.gate_replay[1]) == 1
+            # The second step differs between the two guided backends.
+            assert budgets.source.steps[0][-1][1] == [[False, True]]
+        else:
+            second = [[False, True]] if args.guided_backend == "triton" else [[True, False]]
+            budgets.steps[0] = [([[1, 1]], [[True, False]], [False]), ([[1, 1]], second, [False])]
+            data["generated_token_ids"] = [1, 2 if args.guided_backend == "triton" else 3, 4]
+        data.update(visual_positions=[0, 2], prefill_gate={1: [2]}, decode_budgets=budgets,
+                    decode_visual_links=dict(decode_visual_keys=4, decode_visual_keys_bypassed=2,
+                                             decode_visual_tiles=4, decode_visual_tiles_bypassed=2))
+        if args.guided_backend == "triton":
+            data["tv_guided_vv"] = dict(vv_pairs=3, vv_pairs_bypassed=2,
+                                         triton_prefill_qk_tiles=4, triton_prefill_qk_tiles_bypassed=1)
+        return data
+
+    monkeypatch.setattr(attention_study, "collect", collect)
+    attention_study.main()
+    assert visited == [("torch", False), ("torch", False), ("triton", False), ("triton", True)]
+    report = json.loads(output.read_text())
+    assert report["guided_backend"] == "triton"
+    guided = report["summary"]["combined_binary"]
+    assert guided["torch_decode_head_steps_compared"] == 1
+    assert guided["torch_decode_mask_mismatches"] == 0
+    assert guided["torch_exact_generated_token_matches"] == 0
+    assert guided["triton_prefill_qk_tile_bypass_pct"] == 25
+
+
 @pytest.mark.parametrize("history_study", [False, True])
 def test_vizwiz_lf_cli_uses_all_questions_and_long_answer_scoring(tmp_path, monkeypatch, history_study):
     image = tmp_path / "image.jpg"

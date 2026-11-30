@@ -589,6 +589,15 @@ on each prompt to keep Triton compilation outside the measured interval.
 The Triton path supports batch-one FP16/BF16, head sizes 64 and 128, and up
 to 8,192 prompt plus decode-cache positions.
 
+For accuracy and skip verification, omit `--time-modelopt` and keep
+`--binary-mask-study --combined-only --guided-backend triton`. This evaluates
+original BLASST, PyTorch guided, Triton guided, and Triton random on the
+same cases. The random arm matches each prefill layer's dropped row count
+and each shared decode step's visual key count per layer and head. The
+report separates logically masked V→V pairs from whole prefill QK tiles
+that the GPU kernel bypassed. Decode mask parity is checked only while the
+PyTorch and Triton guided arms have the same generated token prefix.
+
 To diagnose cross-layer T→T → T→V in prefill, run:
 
 ```bash

@@ -8,7 +8,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 
 from answer_benchmarks import ANSWER_BENCHMARKS, VQAV2
-from binary_phase_controls import DECODE_KEY_BUDGET_COUNTS
+from binary_phase_controls import DECODE_KEY_BUDGET_COUNTS, TRITON_AUDIT_COUNTS
 from binary_tv_pipeline import BINARY_TV_COUNTS
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS
 from tile_calibration import write_json
@@ -21,7 +21,7 @@ TILE_COUNTS = ("prefill_tiles", "prefill_tiles_skipped", "decode_tiles", "decode
                *VISUAL_QUERY_COUNTS, *BINARY_TV_COUNTS,
                "random_decode_unmatched_head_steps", "random_decode_guided_only_head_steps",
                "random_prefill_rows_reassigned", "random_decode_tiles_reassigned",
-               "random_decode_visual_keys_reassigned", *DECODE_KEY_BUDGET_COUNTS)
+               "random_decode_visual_keys_reassigned", *DECODE_KEY_BUDGET_COUNTS, *TRITON_AUDIT_COUNTS)
 CASE_FIELDS = ("answer", "vqa_score", "rouge_l", "generated_tokens", "pure_vv_tiles", "vv_tiles_bypassed",
                "answer_changed", "candidate_audit", *TILE_COUNTS)
 PROTOCOLS_BY_METRIC = {protocol.metric: protocol for protocol in ANSWER_BENCHMARKS.values()}
@@ -93,6 +93,10 @@ def accumulate(totals, case, *, reference="baseline", protocol=VQAV2):
             counts[f"{protocol.prefix}_guided_score_sum"] += guided_score
             counts[f"{protocol.prefix}_better_than_guided"] += score > guided_score
             counts[f"{protocol.prefix}_worse_than_guided"] += score < guided_score
+        if name == "combined_binary" and "combined_binary_torch" in case["results"]:
+            reference_score = case["results"]["combined_binary_torch"][protocol.case_score]
+            counts[f"{protocol.prefix}_better_than_torch"] += score > reference_score
+            counts[f"{protocol.prefix}_worse_than_torch"] += score < reference_score
         if "generated_tokens" in result:
             counts["generated_tokens"] += result["generated_tokens"]
             counts["generation_lengths_recorded"] += 1
@@ -114,7 +118,13 @@ def summarize(totals, *, reference="baseline", protocol=VQAV2):
             dropped = totals_for_variant["visual_query_tokens"] - totals_for_variant["visual_query_tokens_selected"]
             summary[name]["prefill_visual_row_drop_pct"] = 100 * dropped / gateable
         if vv_pairs := totals_for_variant.get("vv_pairs"):
-            summary[name]["prefill_vv_qk_bypass_pct"] = 100 * totals_for_variant["vv_pairs_bypassed"] / vv_pairs
+            field = ("prefill_vv_logical_mask_pct" if "triton_prefill_qk_tiles" in totals_for_variant
+                     else "prefill_vv_qk_bypass_pct")
+            summary[name][field] = 100 * totals_for_variant["vv_pairs_bypassed"] / vv_pairs
+        if triton_tiles := totals_for_variant.get("triton_prefill_qk_tiles"):
+            summary[name]["triton_prefill_qk_tile_bypass_pct"] = (
+                100 * totals_for_variant["triton_prefill_qk_tiles_bypassed"] / triton_tiles
+            )
         if visual_keys := totals_for_variant.get("decode_visual_keys"):
             summary[name]["decode_visual_key_drop_pct"] = 100 * totals_for_variant["decode_visual_keys_bypassed"] / visual_keys
         if observed := totals_for_variant.get("generation_lengths_recorded"):
@@ -142,10 +152,24 @@ def print_score_summary(summary, *, protocol=VQAV2):
         comparisons = [("baseline", "")]
         if f"{protocol.prefix}_better_than_guided" in result:
             comparisons.append((name.removesuffix("_random"), "_than_guided"))
+        if f"{protocol.prefix}_better_than_torch" in result:
+            comparisons.append(("combined_binary_torch", "_than_torch"))
         for reference, suffix in comparisons:
             wins = result[f"{protocol.prefix}_better{suffix}"]
             losses = result[f"{protocol.prefix}_worse{suffix}"]
             print(f"  vs {reference}: wins {wins} / losses {losses} / ties {scored - wins - losses}")
+        if "triton_prefill_qk_tiles" in result:
+            print(f"  prefill QK tiles bypassed {result['triton_prefill_qk_tiles_bypassed']:,}/"
+                  f"{result['triton_prefill_qk_tiles']:,} · decode visual keys bypassed "
+                  f"{result['decode_visual_keys_bypassed']:,}/{result['decode_visual_keys']:,} "
+                  f"· decode visual tiles bypassed {result['decode_visual_tiles_bypassed']:,}/"
+                  f"{result['decode_visual_tiles']:,}")
+        if "torch_prefill_row_mask_mismatches" in result:
+            print(f"  PyTorch agreement: {result['torch_prefill_row_mask_mismatches']:,}/"
+                  f"{result['torch_prefill_rows_compared']:,} prefill row decisions differ · "
+                  f"{result['torch_decode_mask_mismatches']:,}/{result['torch_decode_head_steps_compared']:,} "
+                  f"decode masks differ on shared prefixes · {result['torch_exact_generated_token_matches']}/{scored} "
+                  "identical generated token sequences")
 
 
 def save_predictions(output, predictions):
@@ -172,7 +196,7 @@ def merge(paths, output):
                     "binary_tv_pipeline", "prefill_visual_query_study", "binary_mask_study",
                     "binary_tv_prefill_diagnostics", "prefill_vv_drop_sweep", "prefill_vv_drop_order",
                     "decode_tv_drop_sweep", "decode_key_match_study", "random_seed", "combined_only",
-                    "random_prefill_budget", "random_decode_budget", "sample_seed"):
+                    "random_prefill_budget", "random_decode_budget", "sample_seed", "guided_backend", "triton_version"):
             if key in report:
                 expected_config[key] = report[key]
         expected_manifest = {key: shard[key] for key in ("count", "manifest_questions", "manifest_sha256")}

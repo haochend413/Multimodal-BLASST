@@ -12,6 +12,12 @@ DECODE_KEY_BUDGET_COUNTS = (
     "shared_no_visual_keys_head_steps", "shared_fallback_head_steps", "shared_kept_visual_keys",
     "shared_partial_kept_visual_keys",
 )
+TRITON_AUDIT_COUNTS = (
+    "triton_prefill_qk_tiles", "triton_prefill_qk_tiles_bypassed",
+    "torch_prefill_rows_compared", "torch_prefill_row_mask_mismatches",
+    "torch_decode_head_steps_compared", "torch_decode_mask_mismatches",
+    "torch_decode_fallback_mismatches", "torch_exact_generated_token_matches",
+)
 
 
 def random_prefill_gate(visual_positions, guided, rng):
@@ -102,7 +108,7 @@ class DecodeBudgets:
     def select_keys(self, layer, allowed, columns, selected, fallback):
         reference = self._replay(layer, self._widths(allowed, columns, selected))
         if reference is None:
-            return allowed, torch.ones_like(fallback)
+            return allowed, torch.ones(allowed.shape[0], dtype=torch.bool, device=allowed.device)
         chosen, prior_fallback, shared_step = reference
         guided = allowed & torch.tensor(chosen, device=allowed.device)[:, columns]
         keep = guided.sum(-1, keepdim=True)
@@ -124,11 +130,43 @@ class DecodeBudgets:
                 all_kept, partial_steps, all_dropped, no_keys, sum(prior_fallback), total_kept, partial_kept,
             ))))
             self.keys_reassigned += reassigned
-        return randomized, torch.tensor(prior_fallback, device=fallback.device)
+        return randomized, torch.tensor(prior_fallback, device=allowed.device)
 
 
 def case_rng(seed, index, variant):
     return Random(f"{seed}:{index}:{variant}")
+
+
+def compare_guided_backends(reference, triton):
+    """Compare gate decisions while both runs condition on the same token prefix."""
+    prefix = 0
+    for a, b in zip(reference["generated_token_ids"], triton["generated_token_ids"]):
+        if a != b:
+            break
+        prefix += 1
+    prefill, fused_prefill = reference["prefill_gate"], triton["prefill_gate"]
+    if reference["visual_positions"] != triton["visual_positions"] or prefill.keys() != fused_prefill.keys():
+        raise ValueError("Guided backends evaluated different prefill geometry")
+    result = dict(
+        torch_exact_generated_token_matches=int(reference["generated_token_ids"] == triton["generated_token_ids"]),
+        torch_prefill_rows_compared=len(prefill) * len(triton["visual_positions"]),
+        torch_prefill_row_mask_mismatches=sum(len(set(rows) ^ set(fused_prefill[layer]))
+                                                 for layer, rows in prefill.items()),
+        torch_decode_head_steps_compared=0, torch_decode_mask_mismatches=0,
+        torch_decode_fallback_mismatches=0,
+    )
+    for layer, reference_steps in reference["decode_budgets"].steps.items():
+        fused_steps = triton["decode_budgets"].steps[layer]
+        for a, b in zip(reference_steps[:prefix], fused_steps[:prefix]):
+            if a[0] != b[0]:
+                raise ValueError("Guided backends evaluated different visible key geometry on a shared prefix")
+            for widths, ref_mask, fused_mask, ref_fallback, fused_fallback in zip(a[0], a[1], b[1], a[2], b[2]):
+                result["torch_decode_head_steps_compared"] += 1
+                result["torch_decode_mask_mismatches"] += any(
+                    width and x != y for width, x, y in zip(widths, ref_mask, fused_mask)
+                )
+                result["torch_decode_fallback_mismatches"] += ref_fallback != fused_fallback
+    return result
 
 
 @lru_cache(maxsize=4)
