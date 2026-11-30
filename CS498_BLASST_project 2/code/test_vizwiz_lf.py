@@ -24,8 +24,12 @@ def test_vizwiz_lf_matched_random_runs_three_arms_and_checkpoints(tmp_path, monk
     sample = dict(id="1", image=str(image), text_before="", question="What is shown?",
                   benchmark=dict(name="VizWiz-LF", question_id=1, question_text="What is shown?",
                                  reference_answers=[answer]))
-    manifest.write_text(json.dumps(dict(schema="blasst-benchmark-manifest-v1", samples=[sample])))
-    mode = (["--binary-mask-study", "--combined-only"] if combined
+    samples = [sample]
+    if combined:
+        samples.extend(dict(sample, id=str(i), benchmark=dict(sample["benchmark"], question_id=i))
+                       for i in (2, 3))
+    manifest.write_text(json.dumps(dict(schema="blasst-benchmark-manifest-v1", samples=samples)))
+    mode = (["--binary-mask-study", "--combined-only", "--sample-count", "1", "--sample-seed", "7"] if combined
             else ["--decode-key-match-study", "--decode-start-layer", "14"])
     monkeypatch.setattr(sys, "argv", [
         "attention_study.py", "--benchmark", "vizwiz-lf", "--manifest", str(manifest),
@@ -72,6 +76,8 @@ def test_vizwiz_lf_matched_random_runs_three_arms_and_checkpoints(tmp_path, monk
     random_arm = "combined_binary_random" if combined else "decode_binary_random"
     if combined:
         assert report["combined_only"]
+        assert report["sample_seed"] == 7
+        assert [case["question_id"] for case in report["cases"]] == [3]
         assert report["random_prefill_budget"] == "visual_query_rows"
         assert report["random_decode_budget"] == "visual_keys"
         assert set(report["summary"]) == {"baseline", "combined_binary", random_arm}

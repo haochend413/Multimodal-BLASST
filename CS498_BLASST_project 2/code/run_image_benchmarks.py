@@ -1,9 +1,9 @@
-"""Evaluate standard BLASST, guided V→V gating, and random V→V gating with lmms-eval."""
+"""Evaluate standard BLASST and guided versus random attention gates with lmms-eval."""
 from __future__ import annotations
 
 import argparse
 from array import array
-from collections import Counter
+from collections import Counter, defaultdict
 from hashlib import sha256
 from importlib.metadata import version
 import json
@@ -145,7 +145,7 @@ class PrefillRun:
                 )
             elif self.comparison == "full-vv":
                 drop_seed += ":full-vv-random"
-            elif self.comparison == "any-vote":
+            elif self.comparison in ("any-vote", "combined"):
                 positions = visual.nonzero().flatten().tolist()
                 replay = {layer: Random(f"{drop_seed}:{layer}:any-vote").sample(positions, len(dropped))
                           for layer, (dropped, _) in self.guided_layers.items()}
@@ -206,9 +206,52 @@ class DecodeRun(PrefillRun):
         ba.STATE["decode_visual_links"] = None
 
 
-def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_manager, reference_masks):
-    runner = DecodeRun if getattr(args, "comparison", None) == "decode-only" else PrefillRun
-    run = runner(args, arm, reference_masks)
+def sampled_task(task, task_config, manager, limit, seed):
+    """Subset the media and scoring views with the same original row indices."""
+    prepared = (manager.load_config(task_config) if isinstance(task_config, dict)
+                else manager.load_task_or_group(task_config))[task]
+    split = prepared.config.test_split if prepared.has_test_docs() else prepared.config.validation_split
+    docs = prepared.eval_docs_no_media
+    rng = Random(f"{seed}:{task}")
+    population = len(docs)
+    if task == "mme":
+        if limit % 2:
+            raise ValueError("MME requires an even sample size")
+        pairs_by_category = defaultdict(lambda: defaultdict(list))
+        for index, row in enumerate(docs.select_columns(["category", "question_id"])):
+            pairs_by_category[row["category"]][row["question_id"]].append(index)
+        groups = [list(pairs.values()) for pairs in pairs_by_category.values()]
+        if any(len(pair) != 2 for group in groups for pair in group):
+            raise ValueError("MME dataset contains incomplete question pairs")
+        if not len(groups) <= limit // 2 <= sum(map(len, groups)):
+            raise ValueError("MME sample size must cover all categories with complete question pairs")
+        selected = [group.pop(rng.randrange(len(group))) for group in groups]
+        selected.extend(rng.sample([pair for group in groups for pair in group], limit // 2 - len(selected)))
+        indices = sorted(index for pair in selected for index in pair)
+    else:
+        eligible = range(len(docs))
+        if task == "mmbench_en_dev_static":
+            # Its circular scorer counts only original questions as score anchors.
+            eligible = [index for index, row in enumerate(docs.select_columns(["index"])) if row["index"] < 1_000_000]
+        population = len(eligible)
+        if limit > population:
+            raise ValueError(f"{task} has {population} eligible examples, fewer than the requested {limit}")
+        indices = sorted(rng.sample(eligible, limit))
+    prepared.dataset[split] = prepared.dataset[split].select(indices)
+    if prepared.dataset_no_image is not prepared.dataset:
+        prepared.dataset_no_image[split] = docs.select(indices)
+    return prepared, indices, population
+
+
+def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_manager, reference_masks,
+                 prepared_task=None):
+    comparison = args.comparison
+    runs = []
+    for mode, runner in (("prefill", PrefillRun), ("decode", DecodeRun)):
+        if (mode == "prefill" and comparison != "decode-only") or (
+            mode == "decode" and comparison in ("decode-only", "combined")
+        ):
+            runs.append(runner(args, arm, reference_masks.setdefault(mode, {})))
     ba.set_threshold(args.prefill_lambda)
     ba.set_decode_threshold(args.decode_lambda)
     old_policy = ba.STATE["tv_guided_vv"]
@@ -217,31 +260,36 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     ba.STATE["tv_guided_vv"] = None
     ba.STATE["decode_visual_links"] = None
     ba.STATE["collect_stats"] = False
-    hook = model.model.register_forward_pre_hook(run.before_forward, with_kwargs=True)
+    hooks = [model.model.register_forward_pre_hook(run.before_forward, with_kwargs=True) for run in runs]
     try:
         # lmms-eval 0.7.4 passes its prompt options positionally to visual callbacks with two parameters.
-        task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
+        task_config = prepared_task
+        if task_config is None:
+            task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
         report = simple_evaluate(
             model=model, tasks=[task_config], task_manager=task_manager, batch_size=1, num_fewshot=0,
-            limit=args.limit, bootstrap_iters=0, log_samples=False,
+            limit=None if prepared_task is not None else args.limit, bootstrap_iters=0, log_samples=False,
             gen_kwargs="max_new_tokens=128" if task == "vizwiz_vqa_val" else None,
             cli_args=SimpleNamespace(output_path=str(side_output), process_with_media=False),
             **EVAL_SEEDS,
         )
-        run.finish_prompt()
+        for run in runs:
+            run.finish_prompt()
     finally:
-        hook.remove()
+        for hook in hooks:
+            hook.remove()
         ba.STATE["tv_guided_vv"] = old_policy
         ba.STATE["decode_visual_links"] = old_links
         ba.STATE["collect_stats"] = old_stats
-    if not run.counts["visual_prompts"]:
+    if not runs[0].counts["visual_prompts"]:
         raise RuntimeError(f"{task}: no image prompts reached BLASST")
-    if arm == "random" and reference_masks:
+    if arm == "random" and any(reference_masks.values()):
         raise RuntimeError(f"{task}: random arm did not evaluate every reference visual prompt")
     metrics = {key: float(value)
                for key, value in report["results"][task].items()
                if "," in key and "_stderr" not in key and isinstance(value, Real)}
-    return dict(metrics=metrics, counts=dict(run.counts), prompt_sha256=run.prompt_ids.hexdigest(),
+    counts = {key: value for run in runs for key, value in run.counts.items()}
+    return dict(metrics=metrics, counts=counts, prompt_sha256=runs[0].prompt_ids.hexdigest(),
                 generation=report["configs"][task].get("generation_kwargs"),
                 samples=report["n-samples"][task])
 
@@ -252,27 +300,34 @@ def main():
                         help="default: all nine benchmarks, or the seven any-vote benchmarks for decode-only")
     parser.add_argument("--model", default="Qwen/Qwen2.5-VL-7B-Instruct")
     parser.add_argument("--drop-percent", type=float, help="fixed visual drop percentage (default: 85)")
-    parser.add_argument("--start-layer", type=int, help="first gated prefill layer (default: 8)")
+    parser.add_argument("--start-layer", type=int, help="first gated prefill layer (combined: 1, otherwise: 8)")
     parser.add_argument("--prefill-lambda", type=float, default=.9)
     parser.add_argument("--decode-lambda", type=float, default=.1)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--comparison",
-                        choices=("pair-matched", "row-matched", "any-vote", "full-vv", "post-blasst-tiles", "decode-only"),
+                        choices=("pair-matched", "row-matched", "any-vote", "full-vv", "post-blasst-tiles", "decode-only",
+                                 "combined"),
                         default="pair-matched", help="guided versus random attention comparison")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
                         help="square prefill tile size for post-blasst-tiles (default: 32)")
     parser.add_argument("--limit", type=int, help="pilot size per task; MME requires full question pairs")
+    parser.add_argument("--sample-seed", type=int, help="randomly sample --limit examples per task without replacement")
     parser.add_argument("--output", type=Path, help="JSON summary path (default: derived from settings in ~/blasst-results)")
     args = parser.parse_args()
     decode_only = args.comparison == "decode-only"
+    combined = args.comparison == "combined"
     if decode_only and not args.benchmarks and args.limit is None:
         args.limit = 1000
     defaults = ANY_VOTE_BENCHMARKS if decode_only else BENCHMARKS
     benchmarks = list(dict.fromkeys(args.benchmarks or defaults))
     if unknown := set(benchmarks) - BENCHMARKS.keys():
         parser.error(f"unknown benchmark(s): {', '.join(sorted(unknown))}. Choose from {', '.join(BENCHMARKS)}")
-    if args.limit is not None and (args.limit < 1 or "MME" in benchmarks):
-        parser.error("--limit must be positive and requires a selection without MME, whose scoring uses complete pairs")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
+    if args.sample_seed is not None and args.limit is None:
+        parser.error("--sample-seed requires --limit")
+    if "MME" in benchmarks and args.limit is not None and (args.sample_seed is None or args.limit % 2):
+        parser.error("a limited MME run requires --sample-seed and an even --limit to preserve complete pairs")
     if not all(0 < lam <= 1 for lam in (args.prefill_lambda, args.decode_lambda)):
         parser.error("lambdas must be in (0, 1]")
     if decode_only:
@@ -280,10 +335,10 @@ def main():
             parser.error("--comparison decode-only uses all decode layers; omit --start-layer")
     else:
         if args.start_layer is None:
-            args.start_layer = 8
+            args.start_layer = 1 if combined else 8
         if args.start_layer < 1:
             parser.error("--start-layer must be positive")
-    if args.comparison in ("any-vote", "decode-only"):
+    if args.comparison in ("any-vote", "decode-only", "combined"):
         if args.drop_percent is not None:
             parser.error(f"--comparison {args.comparison} derives the drop count from links; omit --drop-percent")
     elif args.drop_percent is None:
@@ -297,7 +352,7 @@ def main():
         parser.error("a CUDA GPU is required")
 
     try:
-        from lmms_eval.evaluator import simple_evaluate
+        from lmms_eval.evaluator import _enable_reentrant_filelocks, simple_evaluate
         from lmms_eval.models.simple.qwen2_5_vl import Qwen2_5_VL
         from lmms_eval.tasks import TaskManager
     except ImportError as error:
@@ -324,6 +379,8 @@ def main():
 
     settings = {key: value for key, value in vars(args).items()
                 if key not in ("output", "benchmarks", "comparison", "tile_size")}
+    if args.sample_seed is None:
+        settings.pop("sample_seed")
     if args.comparison == "post-blasst-tiles":
         settings["tile_size"] = args.tile_size
     settings["random_control"] = {
@@ -333,22 +390,37 @@ def main():
         "full-vv": "matched_rows_with_full_vv",
         "post-blasst-tiles": "matched_post_blasst_vv_tiles",
         "decode-only": "matched_decode_visual_key_counts",
+        "combined": "matched_prefill_visual_rows_and_decode_visual_keys",
     }[args.comparison]
     result = dict(settings=settings, lmms_eval_version=version("lmms_eval"),
                   transformers_version=version("transformers"), requested_benchmarks=benchmarks, benchmarks={})
     fingerprint = sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()[:12]
-    result["evaluation"] = dict(num_fewshot=0, selection="first examples in each task split", **EVAL_SEEDS)
+    selection = ("seeded random subset of each task split" if args.sample_seed is not None
+                 else "first examples in each task split")
+    result["evaluation"] = dict(num_fewshot=0, selection=selection, **EVAL_SEEDS)
     output = args.output or Path.home() / "blasst-results" / f"image-benchmarks-{fingerprint}.json"
     print(f"Output: {output}", flush=True)
     for name in benchmarks:
         task, *primary_metrics = BENCHMARKS[name]
         manager = TaskManager(model_name="qwen2_5_vl")
+        prepared_task = None
+        sample_info = {}
+        if args.sample_seed is not None:
+            _enable_reentrant_filelocks()
+            task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
+            prepared_task, indices, population = sampled_task(task, task_config, manager, args.limit, args.sample_seed)
+            sample_info = dict(sample_indices=indices, population=population)
+            if task == "mme":
+                sample_info["sampling_unit"] = "complete question pairs with at least one pair per category"
+            elif task == "mmbench_en_dev_static":
+                sample_info["sampling_unit"] = "original questions with one option ordering each"
         results = {}
         reference_masks = {}
         for arm in ("baseline", "guided", "random"):
             print(f"Evaluating {name} / {arm}", flush=True)
             side_output = output.parent / f"{output.stem}-details" / name / arm
-            results[arm] = evaluate_arm(model, args, arm, task, side_output, simple_evaluate, manager, reference_masks)
+            results[arm] = evaluate_arm(model, args, arm, task, side_output, simple_evaluate, manager, reference_masks,
+                                        prepared_task=prepared_task)
             results[arm]["score"] = sum(results[arm]["metrics"][key] for key in primary_metrics)
         if len({arm["prompt_sha256"] for arm in results.values()}) != 1:
             raise RuntimeError(f"{name}: the three arms did not evaluate identical tokenized prompts")
@@ -364,10 +436,16 @@ def main():
         counts = results["random"]["counts"]
         if args.comparison == "post-blasst-tiles" and not counts["post_blasst_vv_tiles_dropped"]:
             winner = "no comparison (zero tile drops)"
-        result["benchmarks"][name] = dict(task=task, primary_metrics=primary_metrics, arms=results, winner=winner)
+        result["benchmarks"][name] = dict(task=task, primary_metrics=primary_metrics, arms=results, winner=winner,
+                                          **sample_info)
         write_json(output, result)
         print(f"{name} · " + " · ".join(f"{arm} {values['score']:.4g}" for arm, values in results.items()))
-        if decode_only:
+        if combined:
+            guided_counts = results["guided"]["counts"]
+            print(f"Prefill V→V: matched {counts['dropped_rows']:,} dropped rows. "
+                  f"Causal pairs bypassed: guided {guided_counts['vv_pairs_bypassed']:,}, "
+                  f"random {counts['vv_pairs_bypassed']:,}.")
+        if decode_only or combined:
             print(f"Decode T→V QK keys bypassed: guided {results['guided']['counts']['decode_visual_keys_bypassed']:,}, "
                   f"random {counts['decode_visual_keys_bypassed']:,}. "
                   f"Random reassigned {counts['decode_visual_keys_reassigned']:,} visual keys on shared steps.")

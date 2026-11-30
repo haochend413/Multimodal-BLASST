@@ -11,7 +11,41 @@ import torch
 import attention_study as study
 from binary_phase_controls import DecodeBudgets, random_prefill_gate
 from post_blasst_tiles import PostBLASSTTiles
-from run_image_benchmarks import DecodeRun, PrefillRun
+from run_image_benchmarks import DecodeRun, PrefillRun, evaluate_arm, sampled_task
+
+
+@pytest.mark.parametrize("task", ["gqa", "mme", "mmbench_en_dev_static"])
+def test_benchmark_sampling_keeps_media_and_scoring_rows_aligned(task):
+    class Dataset(list):
+        def select(self, indices):
+            return Dataset(self[index] for index in indices)
+
+        def select_columns(self, names):
+            return Dataset({name: row[name] for name in names} for row in self)
+
+    rows = [
+        dict(index=i if i % 2 == 0 else 1_000_000 + i, question_id=i // 2, category=i // 6)
+        for i in range(18)
+    ]
+
+    def load_task(name):
+        docs = Dataset(rows)
+        return {name: Namespace(config=Namespace(test_split="test"), has_test_docs=lambda: True,
+                               eval_docs_no_media=docs, dataset_no_image={"test": docs},
+                               dataset={"test": Dataset(dict(row, image=i) for i, row in enumerate(rows))})}
+
+    manager = Namespace(load_task_or_group=load_task)
+    prepared, indices, population = sampled_task(task, task, manager, 6, 7)
+    assert indices == sampled_task(task, task, manager, 6, 7)[1]
+    assert len(set(indices)) == 6
+    assert [row["image"] for row in prepared.dataset["test"]] == indices
+    assert prepared.dataset_no_image["test"] == [rows[i] for i in indices]
+    if task == "mme":
+        assert {rows[i]["category"] for i in indices} == {0, 1, 2}
+        assert all((i ^ 1) in indices for i in indices)
+    if task == "mmbench_en_dev_static":
+        assert population == 9
+        assert all(rows[i]["index"] < 1_000_000 for i in indices)
 
 
 def test_random_prefill_preserves_exact_row_and_pair_budgets():
@@ -81,12 +115,13 @@ def test_image_benchmark_random_matches_requested_budget_per_prompt_and_layer(mo
                 assert random_row["vv_pairs_bypassed"] == visual_rows * len(random_row["dropped_token_positions"])
 
 
-def test_image_benchmark_any_vote_uses_previous_layer_and_matches_variable_rows(monkeypatch):
+@pytest.mark.parametrize("comparison", ["any-vote", "combined"])
+def test_image_benchmark_any_vote_uses_previous_layer_and_matches_variable_rows(monkeypatch, comparison):
     ba = study.ba
     monkeypatch.setitem(ba.STATE, "tv_guided_vv", None)
     monkeypatch.setitem(ba.STATE, "ln_lam", math.log(.9))
     monkeypatch.setitem(ba.STATE, "collect_stats", False)
-    args = Namespace(comparison="any-vote", start_layer=2, drop_percent=None, seed=7)
+    args = Namespace(comparison=comparison, start_layer=2, drop_percent=None, seed=7)
     model = Namespace(config=Namespace(image_token_id=99, video_token_id=100,
                                        text_config=Namespace(num_hidden_layers=4)))
     ids = torch.tensor([[1, 99, 99, 99, 99, 2]])
@@ -154,6 +189,51 @@ def test_image_benchmark_decode_only_preserves_prefill_and_matches_shared_decode
     assert first_step == {"guided": 2, "random": 2}
     assert stats["random"]["random_only_head_steps"] == 1
     assert stats["random"]["guided_only_head_steps"] == 0
+
+
+def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monkeypatch, tmp_path):
+    ba = study.ba
+    monkeypatch.setattr(ba, "TILE", 2)
+    for key in ("ln_lam", "decode_override", "decode_lam", "decode_enabled"):
+        monkeypatch.setitem(ba.STATE, key, ba.STATE[key])
+    args = Namespace(comparison="combined", start_layer=1, drop_percent=None, seed=7, tile_size=2,
+                     prefill_lambda=.9, decode_lambda=.9, limit=1)
+    ids = torch.tensor([[1, 2, 99, 99, 99, 99, 3, 4]])
+    q = torch.ones(1, 1, 8, 1)
+    k = torch.tensor([2., 2., 6., 6., 0., 0., 2., 2.]).view_as(q)
+
+    class Model(torch.nn.Module):
+        config = Namespace(image_token_id=99, video_token_id=100, text_config=Namespace(num_hidden_layers=2))
+
+        def forward(self, input_ids):
+            prefill = input_ids.shape[-1] > 1
+            keys = k if prefill else torch.cat((k, k.new_zeros(1, 1, 1, 1)), dim=2)
+            for layer in range(2):
+                out, _ = ba.blasst_attention_forward(Namespace(layer_idx=layer),
+                                                     q if prefill else q[:, :, :1], keys, keys, None)
+                assert out.isfinite().all()
+
+    prepared = object()
+    model = Namespace(model=Model())
+
+    def evaluate(**kwargs):
+        assert kwargs["tasks"] == [prepared] and kwargs["limit"] is None
+        model.model(input_ids=ids)
+        model.model(input_ids=ids[:, :1])
+        return {"results": {"gqa": {"exact_match,none": 1}}, "configs": {"gqa": {}},
+                "n-samples": {"gqa": {"effective": 1}}}
+
+    replay = {}
+    results = {
+        arm: evaluate_arm(model, args, arm, "gqa", tmp_path, evaluate, None, replay, prepared_task=prepared)
+        for arm in ("baseline", "guided", "random")
+    }
+    guided, random = (results[arm]["counts"] for arm in ("guided", "random"))
+    assert len({result["prompt_sha256"] for result in results.values()}) == 1
+    assert guided["dropped_rows"] == random["dropped_rows"] > 0
+    assert guided["decode_visual_keys"] == random["decode_visual_keys"] == 8
+    assert guided["decode_visual_keys_bypassed"] == random["decode_visual_keys_bypassed"]
+    assert all(not masks for masks in replay.values())
 
 
 def test_image_benchmark_post_blasst_uses_shared_survivors_and_matches_whole_tiles(monkeypatch):

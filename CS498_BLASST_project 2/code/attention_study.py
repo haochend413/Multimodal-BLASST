@@ -10,6 +10,7 @@ import math
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
+from random import Random
 from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
@@ -234,6 +235,8 @@ def _default_output(args, manifest_sha256):
         settings.pop("decode_key_match_study")
     if not args.combined_only:
         settings.pop("combined_only")
+    if args.sample_seed is None:
+        settings.pop("sample_seed")
     if args.decode_start_layer is None:
         settings.pop("decode_start_layer")
     settings["manifest_sha256"] = manifest_sha256
@@ -396,7 +399,10 @@ def main() -> None:
     parser.add_argument("--sample-index", type=int, default=0)
     parser.add_argument("--sample-count", type=int,
                         help="number of manifest cases to test, before splitting into shards")
+    parser.add_argument("--sample-seed", type=int, help="seed the manifest order before selecting cases and shards")
     args = parser.parse_args()
+    if args.sample_seed is not None and (args.manifest is None or not args.combined_only):
+        parser.error("--sample-seed requires a manifest and --combined-only")
     if args.decode_start_layer is not None:
         if not args.decode_key_match_study:
             parser.error("--decode-start-layer requires --decode-key-match-study")
@@ -603,6 +609,8 @@ def main() -> None:
         if manifest.get("schema") != "blasst-benchmark-manifest-v1":
             parser.error("unsupported benchmark manifest schema")
         samples = manifest["samples"]
+        if args.sample_seed is not None:
+            Random(args.sample_seed).shuffle(samples)
         if args.answer_protocol is not VQAV2 and requested_sample_count is None:
             reserved = args.calibration_count if args.matched_region_study else 0
             args.sample_count = len(samples) - args.sample_index - reserved
@@ -936,6 +944,9 @@ def _run_tv_vv_sweep(args, parser, samples):
     shard = getattr(args, "vqa_shard", None)
     if shard:
         report.update(vqa_shard=shard, image_max_pixels=args.image_max_pixels, max_prompt_tokens=args.max_tokens)
+    if (sample_seed := getattr(args, "sample_seed", None)) is not None:
+        report["sample_seed"] = sample_seed
+    if shard:
         try:
             vqa_shards.resume(report, args.output, samples, args.sample_index)
         except (ValueError, KeyError, OSError) as error:

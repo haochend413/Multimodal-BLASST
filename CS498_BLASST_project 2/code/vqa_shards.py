@@ -172,7 +172,7 @@ def merge(paths, output):
                     "binary_tv_pipeline", "prefill_visual_query_study", "binary_mask_study",
                     "binary_tv_prefill_diagnostics", "prefill_vv_drop_sweep", "prefill_vv_drop_order",
                     "decode_tv_drop_sweep", "decode_key_match_study", "random_seed", "combined_only",
-                    "random_prefill_budget", "random_decode_budget"):
+                    "random_prefill_budget", "random_decode_budget", "sample_seed"):
             if key in report:
                 expected_config[key] = report[key]
         expected_manifest = {key: shard[key] for key in ("count", "manifest_questions", "manifest_sha256")}
