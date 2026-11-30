@@ -578,6 +578,17 @@ both arms, alternates their order by request, and reports p50 TTFT and TPOT
 ratios relative to ModelOpt. Per-request TPOT divides elapsed time after the
 first token by the number of remaining generated tokens.
 
+Pass `--guided-backend triton` for the fused CUDA comparison. This uses
+ModelOpt's streaming softmax pattern with the guided row and link policies.
+Prefill skips QK entirely for pure visual key tiles when every query row in
+the physical tile is gated off. Mixed tiles still use a tensor-core multiply
+and mask the gated pairs. Decode scores text in parallel, then uses packed
+link history to skip unselected visual blocks before K loads. It reduces the
+retained scores and values in one online softmax. Both timing arms warm up
+on each prompt to keep Triton compilation outside the measured interval.
+The Triton path supports batch-one FP16/BF16, head sizes 64 and 128, and up
+to 8,192 prompt plus decode-cache positions.
+
 To diagnose cross-layer T→T → T→V in prefill, run:
 
 ```bash

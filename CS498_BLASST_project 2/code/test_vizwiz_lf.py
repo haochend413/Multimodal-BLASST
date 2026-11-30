@@ -2,6 +2,7 @@
 import json
 import importlib.metadata
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -91,7 +92,8 @@ def test_vizwiz_lf_matched_random_runs_three_arms_and_checkpoints(tmp_path, monk
     assert report["summary"][random_arm]["mean_decode_steps"] == 29
 
 
-def test_vizwiz_lf_combined_timing_only_runs_guided_and_modelopt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["torch", "triton"])
+def test_vizwiz_lf_combined_timing_only_runs_guided_and_modelopt(tmp_path, monkeypatch, backend):
     image = tmp_path / "image.jpg"
     image.touch()
     manifest, output = tmp_path / "manifest.json", tmp_path / "timing.json"
@@ -105,16 +107,20 @@ def test_vizwiz_lf_combined_timing_only_runs_guided_and_modelopt(tmp_path, monke
     monkeypatch.setattr(sys, "argv", [
         "attention_study.py", "--benchmark", "vizwiz-lf", "--manifest", str(manifest),
         "--binary-mask-study", "--combined-only", "--time-modelopt", "--decode-tokens", "3",
+        "--guided-backend", backend,
         "--lambda", "0.9", "--decode-lambda", "0.9", "--output", str(output),
     ])
     monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(attention_study.torch.cuda, "get_device_name", lambda: "test GPU")
     monkeypatch.setattr(importlib.metadata, "version", lambda _: "test")
     monkeypatch.setattr(attention_study, "modelopt_attention", lambda *_: None)
+    if backend == "triton":
+        monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(__version__="test"))
     visited = []
 
     def collect(args, *_):
         assert not args.matched_random and args.decode_budgets is None
+        assert args.guided_backend == backend
         assert (args.token_gate, args.pipeline_decode_links) == (
             (None, False) if args.use_modelopt else ("vv", True)
         )
@@ -126,7 +132,12 @@ def test_vizwiz_lf_combined_timing_only_runs_guided_and_modelopt(tmp_path, monke
     monkeypatch.setattr(attention_study, "collect", collect)
     attention_study.main()
     report = json.loads(output.read_text())
-    assert visited == [(0, True), (0, False), (0, True), (0, False), (1, False), (1, True)]
+    expected = [(0, True), (0, False), (0, True), (0, False)]
+    if backend == "triton":
+        expected += [(1, False), (1, True)]
+        assert report["timing"]["guided_backend"] == "triton"
+        assert report["timing"]["warmup_requests_per_variant"] == 2
+    assert visited == expected + [(1, False), (1, True)]
     assert set(report["latency"]) == {"modelopt_simulator", "combined_binary"}
     assert len(report["cases"]) == 2
     assert report["latency"]["combined_binary"]["tpot_seconds_p95"] == 2
