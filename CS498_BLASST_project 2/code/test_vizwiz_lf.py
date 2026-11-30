@@ -162,11 +162,14 @@ def test_vizwiz_lf_modelopt_triton_timing_only_uses_seeded_manifest(tmp_path, mo
         "--binary-mask-study", "--combined-only", "--guided-backend", "triton", "--latency-only",
         "--latency-tokens", "16", "--latency-baseline", "modelopt-triton", "--sample-count", "2",
         "--sample-seed", "7", "--lambda", "0.9", "--decode-lambda", "0.3",
+        "--guided-autotune", "--guided-exp2", "--guided-kv-splits", "4",
         "--vqa-shards", "1", "--vqa-shard-index", "0", "--output", str(output),
     ])
     monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(attention_study, "guided_latency_protocol",
-                        lambda tokens, baseline: dict(fixed_new_tokens=tokens, baseline=baseline))
+    def protocol(tokens, baseline, **options):
+        return dict(fixed_new_tokens=tokens, baseline=baseline, guided_kernel=options)
+
+    monkeypatch.setattr(attention_study, "guided_latency_protocol", protocol)
     visited = []
 
     def collect(args, _, benchmark, sample_id):
@@ -185,6 +188,7 @@ def test_vizwiz_lf_modelopt_triton_timing_only_uses_seeded_manifest(tmp_path, mo
     Random(7).shuffle(samples)
     assert visited == [sample["id"] for sample in samples[:2]]
     assert report["latency"]["speedup_p50"] == {"ttft": 2, "tpot": 2}
+    assert report["latency"]["protocol"]["guided_kernel"] == dict(autotune=True, exp2=True, kv_splits=4)
     assert "summary" not in report
     attention_study.main()
     assert len(visited) == 2

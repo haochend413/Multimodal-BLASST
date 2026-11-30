@@ -618,6 +618,17 @@ on each prompt to keep Triton compilation outside the measured interval.
 The Triton path supports batch-one FP16/BF16, head sizes 64 and 128, and up
 to 8,192 prompt plus decode-cache positions.
 
+The two runners accept three independent tuning options with `--guided-backend triton`.
+
+- `--guided-autotune` selects warp counts and pipeline stages at the existing
+  128-token tile geometry. The per-prompt warmup runs the tuning trials. Set
+  `TRITON_PRINT_AUTOTUNING=1` to log the selected launch settings.
+- `--guided-exp2` uses the same base-2 score units for QK, additive masks, and
+  the BLASST cutoff.
+- `--guided-kv-splits 4` splits work across KV ranges at 2,048 or more cached
+  positions. Each split returns partial softmax accumulators and link bits.
+  The merge combines them, and fallback heads process their tiles in order.
+
 For accuracy and skip verification, omit `--time-modelopt` and keep
 `--binary-mask-study --combined-only --guided-backend triton`. This evaluates
 original BLASST, PyTorch guided, Triton guided, and Triton random on the

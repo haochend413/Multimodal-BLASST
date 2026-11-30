@@ -1,4 +1,5 @@
 """Matched random masks and synchronized generation timing for binary attention."""
+from argparse import SUPPRESS
 from collections import Counter, defaultdict
 from functools import lru_cache
 from math import ceil
@@ -6,6 +7,8 @@ from random import Random
 from time import perf_counter
 
 import torch
+
+GUIDED_KV_SPLIT_MIN_TOKENS = 2048
 
 DECODE_KEY_BUDGET_COUNTS = (
     "shared_all_kept_head_steps", "shared_partial_head_steps", "shared_all_dropped_head_steps",
@@ -18,6 +21,21 @@ TRITON_AUDIT_COUNTS = (
     "torch_decode_head_steps_compared", "torch_decode_mask_mismatches",
     "torch_decode_fallback_mismatches", "torch_exact_generated_token_matches",
 )
+
+
+def add_guided_kernel_arguments(parser):
+    parser.add_argument("--guided-autotune", action="store_true", default=SUPPRESS,
+                        help="tune Triton warp counts and pipelining at fixed skip tile geometry")
+    parser.add_argument("--guided-exp2", action="store_true", default=SUPPRESS,
+                        help="use base-2 score units and exponentials in guided Triton attention")
+    parser.add_argument("--guided-kv-splits", type=int, choices=(1, 2, 4, 8), default=SUPPRESS,
+                        help=f"KV splits for decode at {GUIDED_KV_SPLIT_MIN_TOKENS}+ cached positions (default: 1)")
+
+
+def guided_kernel_options(args):
+    settings = vars(args)
+    return {key: settings[f"guided_{key}"] for key in ("autotune", "exp2", "kv_splits")
+            if f"guided_{key}" in settings}
 
 
 def random_prefill_gate(visual_positions, guided, rng):
@@ -285,7 +303,7 @@ def latency_summary(cases, variants):
 
 
 def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_lambda, baseline, *, guided_first,
-                          return_generation=False):
+                          return_generation=False, **guided_options):
     """Warm and time unchanged inputs with the baseline and unaudited Triton."""
     import blasst_attn as ba
     from triton_guided import TritonGuidedAttention
@@ -312,7 +330,8 @@ def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_
             for arm in order:
                 hook = baseline_hook
                 if arm == "guided" and has_visual:
-                    hook = TritonGuidedAttention(visual, num_layers, tokens, prefill_lambda, decode_lambda)
+                    hook = TritonGuidedAttention(visual, num_layers, tokens, prefill_lambda, decode_lambda,
+                                                 **guided_options)
                 ba.STATE["qkv_hook"] = hook
                 with torch.inference_mode():
                     generated, elapsed = timed_generation(model, inputs, tokens)
@@ -336,12 +355,16 @@ def guided_latency_summary(cases, protocol):
                 })
 
 
-def guided_latency_protocol(tokens, baseline):
+def guided_latency_protocol(tokens, baseline, **guided_options):
     from importlib.metadata import version
 
     protocol = dict(baseline=baseline, fixed_new_tokens=tokens, batch_size=1,
                     warmup_per_arm_per_prompt=1, arm_order="alternating", gpu=torch.cuda.get_device_name(),
                     text_only="same baseline for both arms")
+    if guided_options:
+        protocol["guided_kernel"] = guided_options
+        if guided_options.get("kv_splits", 1) > 1:
+            guided_options["kv_split_min_tokens"] = GUIDED_KV_SPLIT_MIN_TOKENS
     if baseline in ("modelopt", "modelopt-triton"):
         protocol["modelopt_version"] = version("nvidia-modelopt")
     if baseline == "modelopt-triton":

@@ -529,10 +529,11 @@ def test_paired_latency_warms_both_backends_and_restores_audit_state(monkeypatch
     factory = "modelopt_triton_attention" if baseline == "modelopt-triton" else "modelopt_attention"
     monkeypatch.setattr(controls, factory, lambda *_: modelopt)
     calls = []
+    tuning = dict(autotune=True, exp2=True, kv_splits=4) if baseline == "modelopt-triton" else {}
 
     class Fused:
-        def __init__(self, visual, layers, tokens, prefill, decode):
-            assert (layers, tokens, prefill, decode) == (28, 16, .9, .3)
+        def __init__(self, visual, layers, tokens, prefill, decode, **options):
+            assert (layers, tokens, prefill, decode, options) == (28, 16, .9, .3, tuning)
 
     def timed(model, inputs, tokens):
         assert not study.ba.STATE["collect_stats"]
@@ -544,7 +545,7 @@ def test_paired_latency_warms_both_backends_and_restores_audit_state(monkeypatch
     model = Namespace(config=Namespace(text_config=Namespace(num_hidden_layers=28)))
     result, output = controls.paired_guided_latency(
         model, {"input_ids": torch.tensor([[1, 99]])}, torch.tensor([False, True]), 16,
-        .9, .3, baseline, guided_first=True, return_generation=True,
+        .9, .3, baseline, guided_first=True, return_generation=True, **tuning,
     )
     assert isinstance(calls[0], Fused) and isinstance(calls[2], Fused) and calls[0] is not calls[2]
     assert calls[1] is calls[3] is modelopt

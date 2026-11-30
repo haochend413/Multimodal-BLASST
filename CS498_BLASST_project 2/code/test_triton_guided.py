@@ -14,22 +14,25 @@ from tv_guided_vv import TVGuidedVV
 
 @pytest.mark.parametrize("mask_kind", ["none", "bool", "additive"])
 @pytest.mark.parametrize("dim", [64, 128])
-def test_combined_triton_preserves_visual_votes_and_decode_links(monkeypatch, mask_kind, dim):
+@pytest.mark.parametrize("exp2,kv_splits", [(False, 1), (True, 1), (False, 4), (True, 4)])
+def test_combined_triton_preserves_visual_votes_and_decode_links(monkeypatch, mask_kind, dim, exp2, kv_splits):
     triton = pytest.importorskip("triton")
     interpreter = triton.knobs.runtime.interpret
     if not interpreter and not torch.cuda.is_available():
         pytest.skip("requires CUDA or TRITON_INTERPRET=1")
-    from triton_guided import TritonGuidedAttention
+    import triton_guided as kernels
 
     device = "cpu" if interpreter else "cuda"
     dtype = torch.float16 if interpreter else torch.bfloat16
     n, layers, steps, heads, kv_heads = 424, 2, 3, 4, 2
+    # The second decode step crosses the split-KV threshold.
+    monkeypatch.setattr(kernels, "GUIDED_KV_SPLIT_MIN_TOKENS", n + 2)
     visual = torch.zeros(n, dtype=torch.bool)
     visual[16:400] = True
     ref_gate = TVGuidedVV(visual, 128, None, token_gate="vv")
     ref_budgets = DecodeBudgets()
     ref_links = DecodeVisualLinks(visual, 128, extend_history=True, budgets=ref_budgets)
-    fused = TritonGuidedAttention(visual, layers, steps, .9, .9, audit=True)
+    fused = kernels.TritonGuidedAttention(visual, layers, steps, .9, .9, audit=True, exp2=exp2, kv_splits=kv_splits)
     for name, value in dict(tv_guided_vv=ref_gate, decode_visual_links=ref_links, qkv_hook=None,
                             collect_stats=False, ln_lam=math.log(.9), decode_override=True,
                             decode_lam=.9, decode_enabled=True).items():
@@ -91,8 +94,9 @@ def test_combined_triton_preserves_visual_votes_and_decode_links(monkeypatch, ma
     drops = {0: [], 1: Random(7).sample(trace["visual_positions"], len(trace["prefill_gate"][1]))}
     replay = DecodeBudgets(Random(7), trace["decode_budgets"], sample_keys=True)
     ref_random = DecodeBudgets(Random(7), trace["decode_budgets"], sample_keys=True)
-    fused_random = TritonGuidedAttention(visual, layers, steps, .9, .9, audit=True,
-                                        prefill_replay=drops, decode_replay=replay)
+    fused_random = kernels.TritonGuidedAttention(visual, layers, steps, .9, .9, audit=True,
+                                                prefill_replay=drops, decode_replay=replay,
+                                                exp2=exp2, kv_splits=kv_splits)
     monkeypatch.setitem(ba.STATE, "tv_guided_vv", TVGuidedVV(visual, 128, None, token_gate="vv", replay=drops))
     monkeypatch.setitem(ba.STATE, "decode_visual_links",
                         DecodeVisualLinks(visual, 128, extend_history=True, budgets=ref_random))

@@ -6,11 +6,12 @@ import torch
 import triton
 import triton.language as tl
 
-from binary_phase_controls import DecodeBudgets
+from binary_phase_controls import DecodeBudgets, GUIDED_KV_SPLIT_MIN_TOKENS
 
 
 TILE = 128
 MAX_TILES = 64
+LOG2E = math.log2(math.e)
 
 
 @triton.jit
@@ -24,11 +25,18 @@ def _max(a, b):
 
 
 @triton.jit
+def _exp(value, EXP2: tl.constexpr):
+    if EXP2:
+        return tl.math.exp2(value)
+    return tl.exp(value)
+
+
+@triton.jit
 def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask, Audit,
-             N, qh, qs, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN,
+             N, qh, qs, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE: tl.constexpr,
              HEADS: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
              CAPACITY: tl.constexpr, FIRST: tl.constexpr, MASK_KIND: tl.constexpr,
-             B: tl.constexpr, AUDIT: tl.constexpr, REPLAY: tl.constexpr):
+             B: tl.constexpr, AUDIT: tl.constexpr, REPLAY: tl.constexpr, EXP2: tl.constexpr):
     head = tl.program_id(0)
     q_tile = tl.program_id(1)
     kv_head = head // GROUP
@@ -68,7 +76,7 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask, Au
                     allowed &= mask
                 else:
                     allowed &= mask > MASK_MIN
-                    scores += mask.to(tl.float32)
+                    scores += mask.to(tl.float32) * MASK_SCALE
             scores = tl.where(allowed, scores, float("-inf"))
             local_max = tl.max(scores, 1)
             updated_max = tl.maximum(maximum, local_max)
@@ -85,8 +93,8 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask, Au
             # The reference makes the BLASST decision across all 128 physical query rows.
             keep = (local_max > float("-inf")) & (local_max - safe_max >= LOG_LAMBDA)
             if tl.max(keep.to(tl.int32), 0) != 0:
-                p = tl.exp(scores - safe_max[:, None])
-                alpha = tl.exp(maximum - safe_max)
+                p = _exp(scores - safe_max[:, None], EXP2)
+                alpha = _exp(maximum - safe_max, EXP2)
                 v = tl.load(V + kv_head * vh + col[:, None] * vs + dims[None, :], col[:, None] < N, 0)
                 numerator = tl.dot(p.to(v.dtype), v, numerator * alpha[:, None])
                 denominator = denominator * alpha + tl.sum(p, 1)
@@ -103,7 +111,7 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask, Au
 
 @triton.jit
 def _decode_text(Q, K, Scores, Visual, Kinds, Mask, N, PROMPT, qh, kh, ks, mh, mk,
-                 SCALE, MASK_MIN, GROUP: tl.constexpr, D: tl.constexpr, CAPACITY: tl.constexpr,
+                 SCALE, MASK_MIN, MASK_SCALE: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr, CAPACITY: tl.constexpr,
                  MASK_KIND: tl.constexpr, B: tl.constexpr):
     head = tl.program_id(0)
     tile = tl.program_id(1)
@@ -125,18 +133,19 @@ def _decode_text(Q, K, Scores, Visual, Kinds, Mask, N, PROMPT, qh, kh, ks, mh, m
                     allowed[:, None], 0).to(tl.float32)
         score = tl.sum(k * q[None, :], 1) * SCALE
         if MASK_KIND == 2:
-            score += mask.to(tl.float32)
+            score += mask.to(tl.float32) * MASK_SCALE
         score = tl.where(allowed, score, float("-inf"))
     tl.store(Scores + head * CAPACITY + col, score, col < N)
 
 
 @triton.jit
 def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask, RandomKeys, RandomFallback,
-                   Audit, Widths,
-                   N, PROMPT, qh, kh, ks, vh, vs, mh, mk, SCALE, LOG_LAMBDA, MASK_MIN,
+                   Audit, Widths, Partial, PartialMetadata,
+                   N, PROMPT, qh, kh, ks, vh, vs, mh, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE: tl.constexpr,
                    GROUP: tl.constexpr, D: tl.constexpr, CAPACITY: tl.constexpr,
                    MASK_KIND: tl.constexpr, B: tl.constexpr, SCAN: tl.constexpr,
-                   AUDIT: tl.constexpr, REPLAY: tl.constexpr, PROMPT_TILES: tl.constexpr):
+                   AUDIT: tl.constexpr, REPLAY: tl.constexpr, PROMPT_TILES: tl.constexpr,
+                   EXP2: tl.constexpr, SPLITS: tl.constexpr):
     head = tl.program_id(0)
     kv_head = head // GROUP
     positions = tl.arange(0, SCAN)
@@ -170,7 +179,15 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask, Rando
     computed_bits = tl.full((), 0, tl.uint64)
     computed_keys = tl.full((), 0, tl.int32)
     computed_tiles = tl.full((), 0, tl.int32)
-    for tile in range(tl.cdiv(N, B)):
+    begin = 0
+    end = tl.cdiv(N, B)
+    if SPLITS > 1:
+        split = tl.program_id(1)
+        width = tl.cdiv(end, SPLITS)
+        begin = tl.where(fallback, 0, split * width)
+        # The fallback BLASST cutoff depends on earlier tiles' joint running maximum.
+        end = tl.where(fallback, tl.where(split == 0, end, 0), tl.minimum(begin + width, end))
+    for tile in range(begin, end):
         col = tile * B + lane
         bit = tl.full((), 1, tl.uint64) << tile
         tile_has_visual = tl.load(Kinds + tile, tile * B < PROMPT, 0) != 0
@@ -199,7 +216,7 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask, Rando
                             compute[:, None], 0).to(tl.float32)
                 visual_scores = tl.sum(k * q[None, :], 1) * SCALE
                 if MASK_KIND == 2:
-                    visual_scores += mask.to(tl.float32)
+                    visual_scores += mask.to(tl.float32) * MASK_SCALE
                 visual_scores = tl.where(compute, visual_scores, float("-inf"))
                 if AUDIT:
                     computed_bits |= bit
@@ -217,21 +234,72 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask, Rando
         kept_max = tl.max(score, 0)
         if kept_max > float("-inf"):
             updated_max = tl.maximum(maximum, kept_max)
-            alpha = tl.exp(maximum - updated_max)
-            p = tl.exp(score - updated_max)
+            alpha = _exp(maximum - updated_max, EXP2)
+            p = _exp(score - updated_max, EXP2)
             v = tl.load(V + kv_head * vh + col[:, None] * vs + dims[None, :],
                         (score > float("-inf"))[:, None], 0).to(tl.float32)
             numerator = numerator * alpha + tl.sum(p[:, None] * v, 0)
             denominator = denominator * alpha + tl.sum(p, 0)
             maximum = updated_max
-    tl.store(Out + head * D + dims, numerator / tl.where(denominator > 0, denominator, 1.0))
-    tl.store(Links + head * CAPACITY + N - 1, current_links)
-    tl.store(Seen + head * CAPACITY + N - 1, current_seen)
+    if SPLITS == 1:
+        tl.store(Out + head * D + dims, numerator / tl.where(denominator > 0, denominator, 1.0))
+        tl.store(Links + head * CAPACITY + N - 1, current_links)
+        tl.store(Seen + head * CAPACITY + N - 1, current_seen)
+        if AUDIT:
+            tl.store(Audit + head * 4, computed_bits)
+            tl.store(Audit + head * 4 + 1, fallback)
+            tl.store(Audit + head * 4 + 2, computed_keys)
+            tl.store(Audit + head * 4 + 3, computed_tiles)
+    else:
+        part = head * SPLITS + split
+        tl.store(Partial + part * (D + 2) + dims, numerator)
+        tl.store(Partial + part * (D + 2) + D, maximum)
+        tl.store(Partial + part * (D + 2) + D + 1, denominator)
+        tl.store(PartialMetadata + part * 6, current_links)
+        tl.store(PartialMetadata + part * 6 + 1, current_seen)
+        if AUDIT:
+            tl.store(PartialMetadata + part * 6 + 2, computed_bits)
+            tl.store(PartialMetadata + part * 6 + 3, fallback)
+            tl.store(PartialMetadata + part * 6 + 4, computed_keys)
+            tl.store(PartialMetadata + part * 6 + 5, computed_tiles)
+
+
+@triton.jit
+def _merge_decode(Partial, Metadata, Out, Links, Seen, Audit, N,
+                  D: tl.constexpr, CAPACITY: tl.constexpr, AUDIT: tl.constexpr,
+                  EXP2: tl.constexpr, SPLITS: tl.constexpr):
+    head = tl.program_id(0)
+    part = head * SPLITS + tl.arange(0, SPLITS)
+    dims = tl.arange(0, D)
+    maximum = tl.load(Partial + part * (D + 2) + D)
+    largest = tl.max(maximum, 0)
+    scale = _exp(maximum - tl.where(largest > float("-inf"), largest, 0.0), EXP2)
+    denominator = tl.sum(tl.load(Partial + part * (D + 2) + D + 1) * scale, 0)
+    numerator = tl.load(Partial + part[:, None] * (D + 2) + dims[None, :])
+    result = tl.sum(numerator * scale[:, None], 0) / tl.where(denominator > 0, denominator, 1.0)
+    tl.store(Out + head * D + dims, result)
+    tl.store(Links + head * CAPACITY + N - 1, tl.reduce(tl.load(Metadata + part * 6).to(tl.uint64), 0, _or))
+    tl.store(Seen + head * CAPACITY + N - 1, tl.max(tl.load(Metadata + part * 6 + 1).to(tl.int32), 0) != 0)
     if AUDIT:
-        tl.store(Audit + head * 4, computed_bits)
-        tl.store(Audit + head * 4 + 1, fallback)
-        tl.store(Audit + head * 4 + 2, computed_keys)
-        tl.store(Audit + head * 4 + 3, computed_tiles)
+        tl.store(Audit + head * 4, tl.reduce(tl.load(Metadata + part * 6 + 2).to(tl.uint64), 0, _or))
+        tl.store(Audit + head * 4 + 1, tl.load(Metadata + head * SPLITS * 6 + 3))
+        tl.store(Audit + head * 4 + 2, tl.sum(tl.load(Metadata + part * 6 + 4), 0))
+        tl.store(Audit + head * 4 + 3, tl.sum(tl.load(Metadata + part * 6 + 5), 0))
+
+
+_PIPELINE_CONFIGS = [triton.Config({}, num_warps=warps, num_stages=stages)
+                     for warps in (4, 8) for stages in (1, 2, 3)]
+_prefill_tuned = triton.autotune(
+    _PIPELINE_CONFIGS, key=["CAPACITY", "D", "GROUP", "FIRST", "MASK_KIND", "AUDIT", "REPLAY", "EXP2"],
+    reset_to_zero=["Votes"],
+)(_prefill)
+_decode_text_tuned = triton.autotune(
+    [triton.Config({}, num_warps=warps) for warps in (2, 4, 8)],
+    key=["CAPACITY", "D", "GROUP", "MASK_KIND", "MASK_SCALE"],
+)(_decode_text)
+_decode_attend_tuned = triton.autotune(
+    _PIPELINE_CONFIGS, key=["SCAN", "D", "GROUP", "MASK_KIND", "AUDIT", "REPLAY", "EXP2", "SPLITS"],
+)(_decode_attend)
 
 
 def _mask_arguments(mask, query, length):
@@ -251,7 +319,8 @@ class TritonGuidedAttention:
     """One prompt's packed link history and layer-to-layer visual row votes."""
 
     def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
-                 *, audit=False, prefill_replay=None, decode_replay=None):
+                 *, audit=False, prefill_replay=None, decode_replay=None,
+                 autotune=False, exp2=False, kv_splits=1):
         self.visual = visual
         self.prompt = len(visual)
         self.max_length = self.prompt + decode_tokens - 1
@@ -259,7 +328,14 @@ class TritonGuidedAttention:
             raise ValueError("Triton guided attention supports up to 8,192 prompt plus decode-cache positions")
         self.capacity = triton.next_power_of_2(max(TILE, self.max_length))
         self.lengths = [0] * layers
-        self.lambdas = math.log(prefill_lambda), math.log(decode_lambda)
+        self.autotune = autotune and not triton.knobs.runtime.interpret
+        self.exp2 = exp2
+        self.score_scale = LOG2E if exp2 else 1.0
+        log = math.log2 if exp2 else math.log
+        self.lambdas = log(prefill_lambda), log(decode_lambda)
+        if kv_splits not in (1, 2, 4, 8):
+            raise ValueError("guided KV split count must be 1, 2, 4, or 8")
+        self.kv_splits = kv_splits
         self.audit = audit
         self.prefill_replay = prefill_replay
         self.decode_replay = decode_replay
@@ -282,6 +358,10 @@ class TritonGuidedAttention:
         self.links = torch.empty(shape, device=device, dtype=torch.int64).unbind(0)
         self.seen = torch.empty(shape, device=device, dtype=torch.bool).unbind(0)
         self.scores = torch.empty((heads, self.capacity), device=device, dtype=torch.float32)
+        if self.kv_splits > 1 and self.max_length >= GUIDED_KV_SPLIT_MIN_TOKENS:
+            self.partial = torch.empty((heads, self.kv_splits, query.shape[-1] + 2), device=device,
+                                       dtype=torch.float32)
+            self.partial_metadata = torch.empty((heads, self.kv_splits, 6), device=device, dtype=torch.int64)
         if self.audit:
             layers = len(self.lengths)
             steps = self.max_length - self.prompt
@@ -375,6 +455,7 @@ class TritonGuidedAttention:
         n = key.shape[-2]
         group = heads // key.shape[1]
         (mask, mh, mq, mk), mask_min, mask_kind = _mask_arguments(attention_mask, query, n)
+        score_scale = scaling * self.score_scale
         out = torch.empty((1, rows, heads, dim), device=query.device, dtype=query.dtype)
         if phase == "prefill":
             if not (rows == n == self.prompt and self.lengths[layer] == 0
@@ -383,13 +464,15 @@ class TritonGuidedAttention:
             if layer == 0:
                 self._initialize(query)
             previous = self.replay_votes[layer] if self.prefill_replay is not None else self.votes[layer]
-            _prefill[(heads, triton.cdiv(n, TILE))](
+            kernel = _prefill_tuned if self.autotune else _prefill
+            schedule = {} if self.autotune else {"num_warps": 8}
+            kernel[(heads, triton.cdiv(n, TILE))](
                 query, key, value, out, self.visual_gpu, self.kinds, previous, self.votes[layer + 1],
                 self.links[layer], self.seen[layer], mask, self.prefill_audit[layer] if self.audit else out,
                 n, *query.stride()[1:3], *key.stride()[1:3],
-                *value.stride()[1:3], mh, mq, mk, scaling, self.lambdas[0], mask_min,
+                *value.stride()[1:3], mh, mq, mk, score_scale, self.lambdas[0], mask_min, self.score_scale,
                 heads, group, dim, self.capacity, layer == 0, mask_kind, TILE,
-                self.audit, self.prefill_replay is not None, num_warps=8,
+                self.audit, self.prefill_replay is not None, self.exp2, **schedule,
             )
         else:
             if not self.prompt < n <= self.max_length or self.lengths[layer] != n - 1:
@@ -398,20 +481,32 @@ class TritonGuidedAttention:
             random_keys, random_fallback = (out, out) if self.decode_replay is None else self._random_decode_keys(
                 layer, step, mask, mask_min, mask_kind,
             )
-            _decode_text[(heads, triton.cdiv(n, TILE))](
+            splits = self.kv_splits if n >= GUIDED_KV_SPLIT_MIN_TOKENS else 1
+            partial, metadata = (self.partial, self.partial_metadata) if splits > 1 else (out, out)
+            audit = self.decode_audit[layer, step] if self.audit else out
+            text_kernel = _decode_text_tuned if self.autotune else _decode_text
+            text_schedule = {} if self.autotune else {"num_warps": 4}
+            text_kernel[(heads, triton.cdiv(n, TILE))](
                 query, key, self.scores, self.visual_gpu, self.kinds, mask, n, self.prompt,
-                query.stride(1), *key.stride()[1:3], mh, mk, scaling, mask_min,
-                group, dim, self.capacity, mask_kind, TILE, num_warps=4,
+                query.stride(1), *key.stride()[1:3], mh, mk, score_scale, mask_min, self.score_scale,
+                group, dim, self.capacity, mask_kind, TILE, **text_schedule,
             )
-            _decode_attend[(heads,)](
+            attend_kernel = _decode_attend_tuned if self.autotune else _decode_attend
+            attend_schedule = {} if self.autotune else {"num_warps": 8}
+            attend_kernel[(heads, splits)](
                 query, key, value, self.scores, out, self.visual_gpu, self.kinds,
                 self.links[layer], self.seen[layer], mask, random_keys, random_fallback,
-                self.decode_audit[layer, step] if self.audit else out,
-                self.widths[layer, step] if self.audit else out,
+                audit, self.widths[layer, step] if self.audit else out, partial, metadata,
                 n, self.prompt, query.stride(1),
-                *key.stride()[1:3], *value.stride()[1:3], mh, mk, scaling, self.lambdas[1], mask_min,
+                *key.stride()[1:3], *value.stride()[1:3], mh, mk, score_scale, self.lambdas[1], mask_min, self.score_scale,
                 group, dim, self.capacity, mask_kind, TILE, triton.next_power_of_2(max(TILE, n)),
-                self.audit, self.decode_replay is not None, triton.cdiv(self.prompt, TILE), num_warps=8,
+                self.audit, self.decode_replay is not None, triton.cdiv(self.prompt, TILE), self.exp2, splits,
+                **attend_schedule,
             )
+            if splits > 1:
+                _merge_decode[(heads,)](
+                    partial, metadata, out, self.links[layer], self.seen[layer], audit, n,
+                    dim, self.capacity, self.audit, self.exp2, splits, num_warps=4,
+                )
         self.lengths[layer] = n
         return out

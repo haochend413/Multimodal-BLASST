@@ -18,7 +18,8 @@ import torch
 import blasst_attn as ba
 from attention_study import visual_token_mask
 from binary_phase_controls import (
-    DECODE_KEY_BUDGET_COUNTS, DecodeBudgets, guided_latency_protocol, guided_latency_summary,
+    DECODE_KEY_BUDGET_COUNTS, DecodeBudgets, add_guided_kernel_arguments, guided_kernel_options,
+    guided_latency_protocol, guided_latency_summary,
     paired_guided_latency, print_guided_latency, random_prefill_gate,
 )
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS, DecodeVisualLinks
@@ -242,6 +243,7 @@ class TritonRun(PrefillRun):
         self.policy = TritonGuidedAttention(
             visual, self.num_layers, self.decode_tokens, self.args.prefill_lambda, self.args.decode_lambda,
             audit=True, prefill_replay=prefill_replay, decode_replay=decode_replay,
+            **guided_kernel_options(self.args),
         )
         ba.STATE["qkv_hook"] = self.policy
 
@@ -364,7 +366,9 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
             output = None if latency_only else original_generate(**inputs)
             measuring = True
             try:
-                options = {"return_generation": True} if latency_only else {}
+                options = guided_kernel_options(args)
+                if latency_only:
+                    options["return_generation"] = True
                 case = paired_guided_latency(
                     hf_model, inputs, visual, latency_protocol["fixed_new_tokens"], args.prefill_lambda,
                     args.decode_lambda, latency_protocol["baseline"], guided_first=bool(len(latency_cases) % 2),
@@ -450,6 +454,7 @@ def main():
                         default="pair-matched", help="guided versus random attention comparison")
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="use Triton for both combined guided and matched random arms")
+    add_guided_kernel_arguments(parser)
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
     parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
     parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
@@ -466,6 +471,8 @@ def main():
     use_triton = args.guided_backend == "triton"
     if use_triton and not combined:
         parser.error("--guided-backend triton requires --comparison combined")
+    if guided_kernel_options(args) and not use_triton:
+        parser.error("guided kernel tuning options require --guided-backend triton")
     if args.latency_tokens is not None and (not use_triton or args.latency_tokens < 2):
         parser.error("--latency-tokens requires --guided-backend triton and at least two tokens")
     if args.latency_tokens is None and (args.latency_only or args.latency_baseline == "modelopt-triton"):
@@ -524,7 +531,8 @@ def main():
     latency_protocol = None
     if args.latency_tokens is not None:
         try:
-            latency_protocol = guided_latency_protocol(args.latency_tokens, args.latency_baseline)
+            latency_protocol = guided_latency_protocol(args.latency_tokens, args.latency_baseline,
+                                                        **guided_kernel_options(args))
         except ImportError as error:
             parser.error(f"install nvidia-modelopt for the ModelOpt latency baseline ({error})")
 

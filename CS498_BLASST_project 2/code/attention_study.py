@@ -20,7 +20,8 @@ import blasst_attn as ba
 from answer_benchmarks import ANSWER_BENCHMARKS, VQAV2
 from binary_tv_pipeline import BinaryTVPipeline
 from binary_phase_controls import (
-    DecodeBudgets, case_rng, compare_guided_backends, guided_latency_protocol, guided_latency_summary,
+    DecodeBudgets, add_guided_kernel_arguments, case_rng, compare_guided_backends, guided_kernel_options,
+    guided_latency_protocol, guided_latency_summary,
     latency_summary, modelopt_attention, paired_guided_latency, print_guided_latency,
     random_prefill_gate, timed_generation,
 )
@@ -273,6 +274,13 @@ def _default_output(args, manifest_sha256):
             parts.extend(("combined-mask", f"seed{args.random_seed}"))
         if args.guided_backend != "torch":
             parts.append(args.guided_backend)
+        options = guided_kernel_options(args)
+        if options.get("autotune"):
+            parts.append("autotuned")
+        if options.get("exp2"):
+            parts.append("exp2")
+        if options.get("kv_splits", 1) > 1:
+            parts.append(f"kvsplit{options['kv_splits']}")
         if args.latency_tokens is not None:
             parts.extend((f"timed{args.latency_tokens}", args.latency_baseline))
         if args.latency_only:
@@ -370,6 +378,7 @@ def main() -> None:
                         help="benchmark fixed-length generation against ModelOpt's PyTorch simulator")
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="backend for combined accuracy or ModelOpt timing")
+    add_guided_kernel_arguments(parser)
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
     parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
     parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
@@ -442,6 +451,8 @@ def main() -> None:
         parser.error("--combined-only requires --binary-mask-study")
     if args.guided_backend == "triton" and not args.combined_only:
         parser.error("--guided-backend triton requires --binary-mask-study --combined-only")
+    if guided_kernel_options(args) and args.guided_backend != "triton":
+        parser.error("guided kernel tuning options require --guided-backend triton")
     if args.latency_tokens is not None and (
         args.latency_tokens < 2 or args.guided_backend != "triton" or args.time_modelopt
     ):
@@ -780,7 +791,7 @@ def _normalized_answer(answer):
 
 def _collect_latency_only(args, parser, samples, manifest_sha256):
     try:
-        protocol = guided_latency_protocol(args.latency_tokens, args.latency_baseline)
+        protocol = guided_latency_protocol(args.latency_tokens, args.latency_baseline, **guided_kernel_options(args))
     except ImportError as error:
         parser.error(f"install nvidia-modelopt for the ModelOpt latency baseline ({error})")
     report = dict(schema="blasst-guided-latency-v1", benchmark=args.benchmark, model=args.model,
@@ -1039,9 +1050,12 @@ def _run_tv_vv_sweep(args, parser, samples):
         report.update(vqa_shard=shard, image_max_pixels=args.image_max_pixels, max_prompt_tokens=args.max_tokens)
     if (sample_seed := getattr(args, "sample_seed", None)) is not None:
         report["sample_seed"] = sample_seed
+    if options := guided_kernel_options(args):
+        report["guided_kernel"] = options
     if latency_tokens is not None:
         try:
-            report["latency_protocol"] = guided_latency_protocol(latency_tokens, args.latency_baseline)
+            report["latency_protocol"] = guided_latency_protocol(latency_tokens, args.latency_baseline,
+                                                                  **guided_kernel_options(args))
         except ImportError as error:
             parser.error(f"install nvidia-modelopt for the ModelOpt latency baseline ({error})")
     if shard:
@@ -1401,6 +1415,7 @@ def _attach_study(args, recorder, num_model_layers=None):
                 recorder.visual, num_model_layers, args.decode_tokens, args.lam, args.decode_lambda or args.lam,
                 audit=not args.time_modelopt, prefill_replay=args.gate_replay,
                 decode_replay=args.decode_budgets if args.gate_replay is not None else None,
+                **guided_kernel_options(args),
             )
             return None
         if args.token_gate:
@@ -1516,7 +1531,7 @@ def _load_model(model_name):
 def _measure_latency(args, model, inputs, visual):
     return paired_guided_latency(
         model, inputs, visual, args.latency_tokens, args.lam, args.decode_lambda or args.lam,
-        args.latency_baseline, guided_first=bool(args.sample_index % 2),
+        args.latency_baseline, guided_first=bool(args.sample_index % 2), **guided_kernel_options(args),
     )
 
 
