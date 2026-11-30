@@ -191,12 +191,13 @@ def test_image_benchmark_decode_only_preserves_prefill_and_matches_shared_decode
     assert stats["random"]["guided_only_head_steps"] == 0
 
 
-def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monkeypatch, tmp_path):
+@pytest.mark.parametrize("backend", ["torch", "triton"])
+def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monkeypatch, tmp_path, backend):
     ba = study.ba
     monkeypatch.setattr(ba, "TILE", 2)
     for key in ("ln_lam", "decode_override", "decode_lam", "decode_enabled"):
         monkeypatch.setitem(ba.STATE, key, ba.STATE[key])
-    args = Namespace(comparison="combined", start_layer=1, drop_percent=None, seed=7, tile_size=2,
+    args = Namespace(comparison="combined", guided_backend=backend, start_layer=1, drop_percent=None, seed=7, tile_size=2,
                      prefill_lambda=.9, decode_lambda=.9, limit=1)
     ids = torch.tensor([[1, 2, 99, 99, 99, 99, 3, 4]])
     q = torch.ones(1, 1, 8, 1)
@@ -213,8 +214,41 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
                                                      q if prefill else q[:, :, :1], keys, keys, None)
                 assert out.isfinite().all()
 
-    prepared = object()
+    prepared = Namespace(config=Namespace(generation_kwargs={"max_new_tokens": 2}))
     model = Namespace(model=Model())
+
+    class Fused:
+        def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
+                     *, audit, prefill_replay, decode_replay):
+            assert audit and decode_tokens == 2 and layers == 2
+            assert prefill_lambda == decode_lambda == .9
+            self.prompt = len(visual)
+            self.lengths = [0] * layers
+            self.drops = prefill_replay if prefill_replay is not None else {0: [], 1: [2, 3]}
+            self.replay = decode_replay
+            self.budgets = decode_replay if decode_replay is not None else DecodeBudgets()
+
+        def __call__(self, *, layer, phase, query, key, **kwargs):
+            self.lengths[layer] = key.shape[-2]
+            if phase == "decode":
+                allowed = torch.ones(1, 4, dtype=torch.bool)
+                columns = torch.tensor([0, 0, 1, 1])
+                selected = torch.tensor([[True, False]])
+                fallback = torch.tensor([False])
+                if self.replay is None:
+                    self.budgets.select(layer, allowed, columns, selected, fallback)
+                else:
+                    actual, _ = self.budgets.select_keys(layer, allowed, columns, selected, fallback)
+                    assert actual.sum() == 2
+            return query.transpose(1, 2)
+
+        def audit_result(self):
+            return dict(tv_guided_vv=dict(visual_query_tokens=8, visual_query_tokens_selected=6,
+                                          visual_query_tokens_gateable=4, triton_prefill_qk_tiles_bypassed=1),
+                        decode_visual_links=dict(decode_visual_keys=8, decode_visual_keys_bypassed=4),
+                        prefill_gate=self.drops, decode_budgets=self.budgets)
+
+    monkeypatch.setitem(sys.modules, "triton_guided", Namespace(TritonGuidedAttention=Fused))
 
     def evaluate(**kwargs):
         assert kwargs["tasks"] == [prepared] and kwargs["limit"] is None
@@ -226,7 +260,8 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
     replay = {}
     results = {
         arm: evaluate_arm(model, args, arm, "gqa", tmp_path, evaluate, None, replay, prepared_task=prepared)
-        for arm in ("baseline", "guided", "random")
+        for arm in (("baseline", "guided_torch", "guided", "random") if backend == "triton"
+                    else ("baseline", "guided", "random"))
     }
     guided, random = (results[arm]["counts"] for arm in ("guided", "random"))
     assert len({result["prompt_sha256"] for result in results.values()}) == 1
@@ -234,6 +269,9 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
     assert guided["decode_visual_keys"] == random["decode_visual_keys"] == 8
     assert guided["decode_visual_keys_bypassed"] == random["decode_visual_keys_bypassed"]
     assert all(not masks for masks in replay.values())
+    if backend == "triton":
+        assert guided["triton_prefill_qk_tiles_bypassed"] == random["triton_prefill_qk_tiles_bypassed"] == 1
+        assert "triton_prefill_qk_tiles_bypassed" not in results["guided_torch"]["counts"]
 
 
 def test_image_benchmark_post_blasst_uses_shared_survivors_and_matches_whole_tiles(monkeypatch):

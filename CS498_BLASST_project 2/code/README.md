@@ -292,9 +292,23 @@ python code/run_image_benchmarks.py \
 
 To run a subset, pass benchmark names as positional arguments. For a smoke
 run, use `python code/run_image_benchmarks.py GQA AI2D --limit 8`.
-MME requires complete question pairs, so run it without a limit.
+MME requires complete question pairs. Run it without a limit or use a
+seeded subset with `--mme-pairs`.
 The harness downloads datasets through Hugging Face. The MMBench, ScienceQA,
 and AI2D task definitions request a Hugging Face token.
+
+For a Triton accuracy and skip pilot on all nine tasks:
+
+```bash
+python code/run_image_benchmarks.py --comparison combined --guided-backend triton \
+  --prefill-lambda 0.9 --decode-lambda 0.3 \
+  --limit 25 --sample-seed 7 --seed 7 --mme-pairs 25
+```
+
+This evaluates original BLASST, PyTorch guided, Triton guided, and Triton
+matched random. MME samples 25 complete pairs with all categories represented.
+The report includes actual prefill QK tiles skipped and visual decode key
+and tile counts for both Triton arms.
 
 | Benchmark | Harness task and headline metric |
 | --- | --- |

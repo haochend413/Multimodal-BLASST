@@ -155,7 +155,7 @@ class PrefillRun:
         self.policy = TVGuidedVV(
             visual, self.tile_size, None, token_gate="vv", start_layer=self.args.start_layer,
             token_drop_percent=token_drop_percent, full_vv=self.comparison == "full-vv", tile_pruning=tile_pruning,
-            random_drop=self.arm != "guided", drop_seed=drop_seed, replay=replay,
+            random_drop=self.arm not in ("guided", "guided_torch"), drop_seed=drop_seed, replay=replay,
         )
         ba.STATE["tv_guided_vv"] = self.policy
 
@@ -173,7 +173,7 @@ class DecodeRun(PrefillRun):
     def start_visual_prompt(self, visual, prompt_number, drop_seed):
         if self.arm == "baseline":
             return
-        budgets = DecodeBudgets()
+        budgets = DecodeBudgets() if self.arm != "guided_torch" else None
         if self.arm == "random":
             guided_key, packed = self.reference_masks.pop(prompt_number, (None, None))
             if guided_key != self.prompt_key:
@@ -194,22 +194,84 @@ class DecodeRun(PrefillRun):
             # Only retain the compressed replay trace across prompts.
             packed = zlib.compress(json.dumps(budgets.steps, separators=(",", ":")).encode())
             self.reference_masks[self.counts["visual_prompts"]] = self.prompt_key, packed
-        else:
-            self.counts["decode_visual_keys_reassigned"] += budgets.keys_reassigned
-            self.counts.update(budgets.shared_key_counts)
-            self.counts["random_only_head_steps"] += budgets.tail_head_steps
-            self.counts["guided_only_head_steps"] += sum(
-                max(len(steps) - len(budgets.steps[layer]), 0) * len(steps[0][0])
-                for layer, steps in budgets.source.steps.items() if steps
-            )
+        elif self.arm == "random":
+            accumulate_decode_replay(self.counts, budgets)
         self.policy = None
         ba.STATE["decode_visual_links"] = None
 
 
+def accumulate_decode_replay(counts, budgets):
+    counts["decode_visual_keys_reassigned"] += budgets.keys_reassigned
+    counts.update(budgets.shared_key_counts)
+    counts["random_only_head_steps"] += budgets.tail_head_steps
+    counts["guided_only_head_steps"] += sum(
+        max(len(steps) - len(budgets.steps[layer]), 0) * len(steps[0][0])
+        for layer, steps in budgets.source.steps.items() if steps
+    )
+
+
+class TritonRun(PrefillRun):
+    def __init__(self, args, arm, reference_masks, decode_tokens):
+        super().__init__(args, arm, reference_masks)
+        self.decode_tokens = decode_tokens
+        self.counts.update(dict.fromkeys(DECODE_LINK_COUNTS, 0))
+        if arm == "random":
+            self.counts.update(dict.fromkeys(DECODE_KEY_BUDGET_COUNTS, 0))
+
+    def start_visual_prompt(self, visual, prompt_number, drop_seed):
+        from triton_guided import TritonGuidedAttention
+
+        prefill_replay, decode_replay = None, None
+        if self.arm == "random":
+            guided_key, packed = self.reference_masks.pop(prompt_number, (None, None))
+            if guided_key != self.prompt_key:
+                raise RuntimeError(f"Random arm did not receive the same visual prompt {prompt_number} as guided")
+            prefill, decode = json.loads(zlib.decompress(packed))
+            positions = visual.nonzero().flatten().tolist()
+            prefill_replay = {int(layer): Random(f"{drop_seed}:{layer}:any-vote").sample(positions, len(rows))
+                              for layer, rows in prefill.items()}
+            self.counts["dropped_rows_reassigned"] += sum(
+                len(set(rows) - set(prefill[str(layer)])) for layer, rows in prefill_replay.items()
+            )
+            source = DecodeBudgets()
+            source.steps.update({int(layer): steps for layer, steps in decode.items()})
+            decode_replay = DecodeBudgets(Random(f"{drop_seed}:decode"), source, sample_keys=True)
+        self.policy = TritonGuidedAttention(
+            visual, self.num_layers, self.decode_tokens, self.args.prefill_lambda, self.args.decode_lambda,
+            audit=True, prefill_replay=prefill_replay, decode_replay=decode_replay,
+        )
+        ba.STATE["qkv_hook"] = self.policy
+
+    def finish_prompt(self):
+        if self.policy is None:
+            return
+        if any(length < self.policy.prompt for length in self.policy.lengths):
+            raise RuntimeError("Triton did not observe every language-model prefill layer")
+        trace = self.policy.audit_result()
+        prefill = trace["tv_guided_vv"]
+        self.counts.update(prefill)
+        self.counts["gateable_rows"] += prefill["visual_query_tokens_gateable"]
+        self.counts["dropped_rows"] += prefill["visual_query_tokens"] - prefill["visual_query_tokens_selected"]
+        self.counts.update(trace["decode_visual_links"])
+        budgets = trace["decode_budgets"]
+        if self.arm == "guided":
+            packed = zlib.compress(json.dumps((trace["prefill_gate"], budgets.steps), separators=(",", ":")).encode())
+            self.reference_masks[self.counts["visual_prompts"]] = self.prompt_key, packed
+        else:
+            accumulate_decode_replay(self.counts, budgets)
+        self.policy = None
+        ba.STATE["qkv_hook"] = None
+
+
+def load_task(task, task_config, manager):
+    if isinstance(task_config, dict):
+        return manager.load_config(task_config)[task]
+    return manager.load_task_or_group(task_config)[task]
+
+
 def sampled_task(task, task_config, manager, limit, seed):
     """Subset the media and scoring views with the same original row indices."""
-    prepared = (manager.load_config(task_config) if isinstance(task_config, dict)
-                else manager.load_task_or_group(task_config))[task]
+    prepared = load_task(task, task_config, manager)
     split = prepared.config.test_split if prepared.has_test_docs() else prepared.config.validation_split
     docs = prepared.eval_docs_no_media
     rng = Random(f"{seed}:{task}")
@@ -246,26 +308,41 @@ def sampled_task(task, task_config, manager, limit, seed):
 def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_manager, reference_masks,
                  prepared_task=None):
     comparison = args.comparison
+    # lmms-eval 0.7.4 passes options positionally to visual callbacks with two parameters.
+    task_config = prepared_task
+    if task_config is None:
+        task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
+    use_triton = getattr(args, "guided_backend", "torch") == "triton" and arm in ("guided", "random")
     runs = []
-    for mode, runner in (("prefill", PrefillRun), ("decode", DecodeRun)):
-        if (mode == "prefill" and comparison != "decode-only") or (
-            mode == "decode" and comparison in ("decode-only", "combined")
-        ):
-            runs.append(runner(args, arm, reference_masks.setdefault(mode, {})))
+    if use_triton:
+        if prepared_task is None:
+            from lmms_eval.evaluator import _enable_reentrant_filelocks
+
+            _enable_reentrant_filelocks()
+            task_config = load_task(task, task_config, task_manager)
+        generation = task_config.config.generation_kwargs or {}
+        decode_tokens = 128 if task == "vizwiz_vqa_val" else generation.get("max_new_tokens")
+        if not isinstance(decode_tokens, int) or decode_tokens < 1:
+            raise ValueError(f"{task}: Triton audit requires a positive task max_new_tokens")
+        runs.append(TritonRun(args, arm, reference_masks.setdefault("triton", {}), decode_tokens))
+    else:
+        for mode, runner in (("prefill", PrefillRun), ("decode", DecodeRun)):
+            if (mode == "prefill" and comparison != "decode-only") or (
+                mode == "decode" and comparison in ("decode-only", "combined")
+            ):
+                runs.append(runner(args, arm, reference_masks.setdefault(mode, {})))
     ba.set_threshold(args.prefill_lambda)
     ba.set_decode_threshold(args.decode_lambda)
     old_policy = ba.STATE["tv_guided_vv"]
     old_links = ba.STATE["decode_visual_links"]
+    old_hook = ba.STATE["qkv_hook"]
     old_stats = ba.STATE["collect_stats"]
     ba.STATE["tv_guided_vv"] = None
     ba.STATE["decode_visual_links"] = None
+    ba.STATE["qkv_hook"] = None
     ba.STATE["collect_stats"] = False
     hooks = [model.model.register_forward_pre_hook(run.before_forward, with_kwargs=True) for run in runs]
     try:
-        # lmms-eval 0.7.4 passes its prompt options positionally to visual callbacks with two parameters.
-        task_config = prepared_task
-        if task_config is None:
-            task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
         report = simple_evaluate(
             model=model, tasks=[task_config], task_manager=task_manager, batch_size=1, num_fewshot=0,
             limit=None if prepared_task is not None else args.limit, bootstrap_iters=0, log_samples=False,
@@ -280,6 +357,7 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
             hook.remove()
         ba.STATE["tv_guided_vv"] = old_policy
         ba.STATE["decode_visual_links"] = old_links
+        ba.STATE["qkv_hook"] = old_hook
         ba.STATE["collect_stats"] = old_stats
     if not runs[0].counts["visual_prompts"]:
         raise RuntimeError(f"{task}: no image prompts reached BLASST")
@@ -308,14 +386,20 @@ def main():
                         choices=("pair-matched", "row-matched", "any-vote", "full-vv", "post-blasst-tiles", "decode-only",
                                  "combined"),
                         default="pair-matched", help="guided versus random attention comparison")
+    parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
+                        help="use Triton for both combined guided and matched random arms")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
                         help="square prefill tile size for post-blasst-tiles (default: 32)")
     parser.add_argument("--limit", type=int, help="pilot size per task; MME requires full question pairs")
     parser.add_argument("--sample-seed", type=int, help="randomly sample --limit examples per task without replacement")
+    parser.add_argument("--mme-pairs", type=int, help="sample this many complete MME pairs instead of --limit rows")
     parser.add_argument("--output", type=Path, help="JSON summary path (default: derived from settings in ~/blasst-results)")
     args = parser.parse_args()
     decode_only = args.comparison == "decode-only"
     combined = args.comparison == "combined"
+    use_triton = args.guided_backend == "triton"
+    if use_triton and not combined:
+        parser.error("--guided-backend triton requires --comparison combined")
     if decode_only and not args.benchmarks and args.limit is None:
         args.limit = 1000
     defaults = ANY_VOTE_BENCHMARKS if decode_only else BENCHMARKS
@@ -326,7 +410,10 @@ def main():
         parser.error("--limit must be positive")
     if args.sample_seed is not None and args.limit is None:
         parser.error("--sample-seed requires --limit")
-    if "MME" in benchmarks and args.limit is not None and (args.sample_seed is None or args.limit % 2):
+    if args.mme_pairs is not None and (args.mme_pairs < 1 or "MME" not in benchmarks or args.sample_seed is None):
+        parser.error("--mme-pairs requires MME, a positive pair count, and --sample-seed")
+    if ("MME" in benchmarks and args.limit is not None and args.mme_pairs is None and
+            (args.sample_seed is None or args.limit % 2)):
         parser.error("a limited MME run requires --sample-seed and an even --limit to preserve complete pairs")
     if not all(0 < lam <= 1 for lam in (args.prefill_lambda, args.decode_lambda)):
         parser.error("lambdas must be in (0, 1]")
@@ -348,6 +435,8 @@ def main():
     if args.tile_size is not None and args.comparison != "post-blasst-tiles":
         parser.error("--tile-size requires --comparison post-blasst-tiles")
     args.tile_size = args.tile_size or (32 if args.comparison == "post-blasst-tiles" else ba.TILE)
+    if use_triton and args.start_layer != 1:
+        parser.error("the Triton combined prefill gate starts at layer 1")
     if not torch.cuda.is_available():
         parser.error("a CUDA GPU is required")
 
@@ -357,6 +446,11 @@ def main():
         from lmms_eval.tasks import TaskManager
     except ImportError as error:
         parser.error(f"install the benchmark dependencies listed in code/README.md ({error})")
+    if use_triton:
+        try:
+            import triton
+        except ImportError as error:
+            parser.error(f"--guided-backend triton needs CUDA Triton ({error})")
 
     class BenchmarkModel(Qwen2_5_VL):
         def clean(self):
@@ -381,6 +475,10 @@ def main():
                 if key not in ("output", "benchmarks", "comparison", "tile_size")}
     if args.sample_seed is None:
         settings.pop("sample_seed")
+    if args.mme_pairs is None:
+        settings.pop("mme_pairs")
+    if not use_triton:
+        settings.pop("guided_backend")
     if args.comparison == "post-blasst-tiles":
         settings["tile_size"] = args.tile_size
     settings["random_control"] = {
@@ -394,6 +492,9 @@ def main():
     }[args.comparison]
     result = dict(settings=settings, lmms_eval_version=version("lmms_eval"),
                   transformers_version=version("transformers"), requested_benchmarks=benchmarks, benchmarks={})
+    if use_triton:
+        result.update(triton_version=triton.__version__,
+                      arm_backends={"baseline": "torch", "guided_torch": "torch", "guided": "triton", "random": "triton"})
     fingerprint = sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()[:12]
     selection = ("seeded random subset of each task split" if args.sample_seed is not None
                  else "first examples in each task split")
@@ -408,7 +509,8 @@ def main():
         if args.sample_seed is not None:
             _enable_reentrant_filelocks()
             task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
-            prepared_task, indices, population = sampled_task(task, task_config, manager, args.limit, args.sample_seed)
+            limit = 2 * args.mme_pairs if task == "mme" and args.mme_pairs is not None else args.limit
+            prepared_task, indices, population = sampled_task(task, task_config, manager, limit, args.sample_seed)
             sample_info = dict(sample_indices=indices, population=population)
             if task == "mme":
                 sample_info["sampling_unit"] = "complete question pairs with at least one pair per category"
@@ -416,18 +518,21 @@ def main():
                 sample_info["sampling_unit"] = "original questions with one option ordering each"
         results = {}
         reference_masks = {}
-        for arm in ("baseline", "guided", "random"):
+        arms = ("baseline", "guided_torch", "guided", "random") if use_triton else ("baseline", "guided", "random")
+        for arm in arms:
             print(f"Evaluating {name} / {arm}", flush=True)
             side_output = output.parent / f"{output.stem}-details" / name / arm
             results[arm] = evaluate_arm(model, args, arm, task, side_output, simple_evaluate, manager, reference_masks,
                                         prepared_task=prepared_task)
             results[arm]["score"] = sum(results[arm]["metrics"][key] for key in primary_metrics)
         if len({arm["prompt_sha256"] for arm in results.values()}) != 1:
-            raise RuntimeError(f"{name}: the three arms did not evaluate identical tokenized prompts")
+            raise RuntimeError(f"{name}: the arms did not evaluate identical tokenized prompts")
         if args.comparison == "post-blasst-tiles":
             tile_fields = ("post_blasst_vv_candidates", "post_blasst_vv_tiles_dropped")
             if any(results["guided"]["counts"][key] != results["random"]["counts"][key] for key in tile_fields):
                 raise RuntimeError(f"{name}: guided and random post-BLASST tile budgets differ")
+        if use_triton and results["guided"]["counts"]["dropped_rows"] != results["random"]["counts"]["dropped_rows"]:
+            raise RuntimeError(f"{name}: Triton prefill row budgets differ")
         baseline = results["baseline"]["score"]
         for arm in results.values():
             arm["percent_of_baseline"] = 100 * arm["score"] / baseline if baseline else None
@@ -440,15 +545,26 @@ def main():
                                           **sample_info)
         write_json(output, result)
         print(f"{name} · " + " · ".join(f"{arm} {values['score']:.4g}" for arm, values in results.items()))
-        if combined:
+        if use_triton:
+            guided_counts = results["guided"]["counts"]
+            print(f"Prefill QK tiles bypassed: guided {guided_counts['triton_prefill_qk_tiles_bypassed']:,}/"
+                  f"{guided_counts['triton_prefill_qk_tiles']:,}, random {counts['triton_prefill_qk_tiles_bypassed']:,}/"
+                  f"{counts['triton_prefill_qk_tiles']:,}. Matched {counts['dropped_rows']:,} dropped visual rows.")
+        elif combined:
             guided_counts = results["guided"]["counts"]
             print(f"Prefill V→V: matched {counts['dropped_rows']:,} dropped rows. "
                   f"Causal pairs bypassed: guided {guided_counts['vv_pairs_bypassed']:,}, "
                   f"random {counts['vv_pairs_bypassed']:,}.")
         if decode_only or combined:
-            print(f"Decode T→V QK keys bypassed: guided {results['guided']['counts']['decode_visual_keys_bypassed']:,}, "
-                  f"random {counts['decode_visual_keys_bypassed']:,}. "
+            guided_counts = results["guided"]["counts"]
+            print(f"Decode T→V QK keys bypassed: guided {guided_counts['decode_visual_keys_bypassed']:,}/"
+                  f"{guided_counts['decode_visual_keys']:,}, random {counts['decode_visual_keys_bypassed']:,}/"
+                  f"{counts['decode_visual_keys']:,}. "
                   f"Random reassigned {counts['decode_visual_keys_reassigned']:,} visual keys on shared steps.")
+            if use_triton:
+                print(f"Decode visual tiles bypassed: guided {guided_counts['decode_visual_tiles_bypassed']:,}/"
+                      f"{guided_counts['decode_visual_tiles']:,}, random {counts['decode_visual_tiles_bypassed']:,}/"
+                      f"{counts['decode_visual_tiles']:,}.")
             print(f"Shared head-steps: all kept {counts['shared_all_kept_head_steps']:,}, "
                   f"partially kept {counts['shared_partial_head_steps']:,}, "
                   f"all dropped {counts['shared_all_dropped_head_steps']:,}, "
