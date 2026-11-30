@@ -244,6 +244,8 @@ def _default_output(args, manifest_sha256):
     if args.latency_tokens is None:
         settings.pop("latency_tokens")
         settings.pop("latency_baseline")
+    if not args.latency_only:
+        settings.pop("latency_only")
     if args.decode_start_layer is None:
         settings.pop("decode_start_layer")
     settings["manifest_sha256"] = manifest_sha256
@@ -273,6 +275,8 @@ def _default_output(args, manifest_sha256):
             parts.append(args.guided_backend)
         if args.latency_tokens is not None:
             parts.extend((f"timed{args.latency_tokens}", args.latency_baseline))
+        if args.latency_only:
+            parts.append("latency-only")
     elif args.decode_tv_drop_sweep:
         rates = "_".join(f"{rate:g}" for rate in args.decode_tv_drop_sweep)
         parts.extend(("decode-tv", f"drop{rates[:24]}", f"seed{args.random_seed}"))
@@ -367,7 +371,8 @@ def main() -> None:
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="backend for combined accuracy or ModelOpt timing")
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
-    parser.add_argument("--latency-baseline", choices=("modelopt", "torch"), default="modelopt",
+    parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
+    parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
                         help="implementation of original BLASST for the latency comparison")
     parser.add_argument("--vqa-accuracy", "--score-answers", action="store_true",
                         help="score paired predictions using the selected benchmark's metric")
@@ -440,8 +445,12 @@ def main() -> None:
     if args.latency_tokens is not None and (
         args.latency_tokens < 2 or args.guided_backend != "triton" or args.time_modelopt
     ):
-        parser.error("--latency-tokens requires Triton combined accuracy mode and at least two tokens")
-    args.matched_random |= args.combined_only and not args.time_modelopt
+        parser.error("--latency-tokens requires Triton combined mode and at least two tokens")
+    if args.latency_tokens is None and (args.latency_only or args.latency_baseline == "modelopt-triton"):
+        parser.error("the requested latency mode requires --latency-tokens")
+    if args.latency_only and (args.demo or args.matched_random):
+        parser.error("--latency-only requires real model inputs and omits matched random")
+    args.matched_random |= args.combined_only and not (args.time_modelopt or args.latency_only)
     if (args.matched_random or args.time_modelopt) and not args.binary_mask_study:
         parser.error("--matched-random and --time-modelopt require --binary-mask-study")
     if args.matched_random and args.time_modelopt:
@@ -705,7 +714,9 @@ def main() -> None:
     if args.output is None:
         args.output = _default_output(args, manifest_sha256)
         print(f"Output: {args.output}", flush=True)
-    if args.matched_region_study or args.gate_distribution:
+    if args.latency_only:
+        _collect_latency_only(args, parser, samples if args.manifest else [None], manifest_sha256)
+    elif args.matched_region_study or args.gate_distribution:
         from matched_region_study import run
 
         try:
@@ -765,6 +776,37 @@ def _collect_score_distributions(args, parser, samples, calibration):
 
 def _normalized_answer(answer):
     return " ".join("".join(char if char.isalnum() else " " for char in answer.casefold()).split())
+
+
+def _collect_latency_only(args, parser, samples, manifest_sha256):
+    try:
+        protocol = guided_latency_protocol(args.latency_tokens, args.latency_baseline)
+    except ImportError as error:
+        parser.error(f"install nvidia-modelopt for the ModelOpt latency baseline ({error})")
+    report = dict(schema="blasst-guided-latency-v1", benchmark=args.benchmark, model=args.model,
+                  blasst_lambda=args.lam, decode_lambda=args.decode_lambda, pairs_requested=len(samples),
+                  sample_seed=args.sample_seed, manifest_sha256=manifest_sha256, vqa_shard=args.vqa_shard,
+                  image_max_pixels=args.image_max_pixels, max_prompt_tokens=args.max_tokens,
+                  latency_protocol=protocol, cases=[])
+    with vqa_shards.claim(args.output):
+        if args.vqa_shard:
+            vqa_shards.resume(report, args.output, samples, args.sample_index)
+        completed = len(report["cases"])
+        for index, sample in enumerate(samples[completed:], start=args.sample_index + completed):
+            run = argparse.Namespace(**dict(vars(args), sample_index=index))
+            benchmark, sample_id = (sample["benchmark"], sample["id"]) if sample else ({}, str(index))
+            if sample:
+                _select_sample(run, parser, sample)
+            if args.vqa_accuracy:
+                run.question = f"{benchmark['question_text']}\n{args.answer_protocol.instruction}"
+            metadata = collect(run, parser, benchmark, sample_id)
+            report["cases"].append(dict(sample_index=index, sample_id=sample_id, question_id=benchmark.get("question_id"),
+                                        **metadata["latency"]))
+            report["latency"] = guided_latency_summary(report["cases"], protocol)
+            write_json(args.output, report)
+            print(f"Timed guided and {args.latency_baseline} for {len(report['cases'])}/{len(samples)} cases", flush=True)
+    print(f"Wrote latency report to {args.output}")
+    print_guided_latency(report.get("latency") or guided_latency_summary(report["cases"], protocol))
 
 
 def _collect_tv_vv_sweep(args, parser, samples):
@@ -1471,6 +1513,13 @@ def _load_model(model_name):
         attn_implementation={"text_config": "blasst", "vision_config": "sdpa"}).eval()
 
 
+def _measure_latency(args, model, inputs, visual):
+    return paired_guided_latency(
+        model, inputs, visual, args.latency_tokens, args.lam, args.decode_lambda or args.lam,
+        args.latency_baseline, guided_first=bool(args.sample_index % 2),
+    )
+
+
 def _collect(args, parser, benchmark, sample_id, score_stream: BinaryIO | None) -> dict:
     ba.set_threshold(args.lam or None)
     ba.set_decode_threshold(args.decode_lambda or None, inherit=args.decode_lambda is None)
@@ -1547,6 +1596,8 @@ def _collect(args, parser, benchmark, sample_id, score_stream: BinaryIO | None) 
                                    video_token_id=model.config.video_token_id)
         if not visual.any():
             raise ValueError("Processor produced no image/video tokens; check the media input")
+        if getattr(args, "latency_only", False):
+            return dict(latency=_measure_latency(args, model, inputs, visual))
         recorder = AttentionRecorder(visual, selected_layers, selected_heads,
                                      args.raw_dir, args.max_tiles, score_stream)
         if args.vv_prefix_attention:
@@ -1568,10 +1619,7 @@ def _collect(args, parser, benchmark, sample_id, score_stream: BinaryIO | None) 
                     **media_metadata,
                     "answer": processor.tokenizer.decode(generated[0, length:], skip_special_tokens=True)}
         if getattr(args, "measure_latency", False):
-            metadata["latency"] = paired_guided_latency(
-                model, inputs, visual, args.latency_tokens, args.lam, args.decode_lambda or args.lam,
-                args.latency_baseline, guided_first=bool(args.sample_index % 2),
-            )
+            metadata["latency"] = _measure_latency(args, model, inputs, visual)
     if getattr(args, "binary_mask_study", False) or getattr(args, "decode_key_match_study", False):
         metadata["timing"] = timing
         if args.time_modelopt:

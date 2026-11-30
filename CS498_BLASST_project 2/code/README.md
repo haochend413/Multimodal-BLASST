@@ -318,6 +318,13 @@ BLASST simulator. Use `--latency-baseline torch` to time the same original
 PyTorch BLASST implementation used for accuracy. Both timing arms use the
 chosen baseline for text-only prompts.
 
+Use `--latency-only --latency-tokens 16 --latency-baseline modelopt-triton`
+with the combined Triton settings to repeat the timing pass with NVIDIA
+ModelOpt's fused skip-softmax kernel. This mode runs just the baseline and
+guided timing arms. Both use the same phase lambdas and the same language
+attention hook. The ModelOpt adapter expects unpadded batch-one prompts and
+an append-only KV cache. The report records the installed ModelOpt version.
+
 | Benchmark | Harness task and headline metric |
 | --- | --- |
 | MME | `mme`, sum of the perception and cognition scores |
@@ -621,6 +628,8 @@ that the GPU kernel bypassed. Decode mask parity is checked only while the
 PyTorch and Triton guided arms have the same generated token prefix.
 The same latency flags work for this manifest runner. For VizWiz-LF, use
 `--latency-tokens 128` to time long-form decode.
+Add `--latency-only --latency-baseline modelopt-triton` for the paired
+comparison with ModelOpt's fused kernel.
 
 To diagnose cross-layer T→T → T→V in prefill, run:
 

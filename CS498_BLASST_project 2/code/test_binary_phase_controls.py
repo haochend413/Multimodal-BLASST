@@ -274,7 +274,8 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
         assert "triton_prefill_qk_tiles_bypassed" not in results["guided_torch"]["counts"]
 
 
-def test_suite_latency_generations_do_not_change_scored_prompt_counts(monkeypatch, tmp_path):
+@pytest.mark.parametrize("latency_only", [False, True])
+def test_suite_latency_generations_do_not_change_scored_prompt_counts(monkeypatch, tmp_path, latency_only):
     import run_image_benchmarks as suite
 
     ba = study.ba
@@ -300,9 +301,13 @@ def test_suite_latency_generations_do_not_change_scored_prompt_counts(monkeypatc
     prompts = (torch.tensor([[1, 99, 99, 2]]), torch.tensor([[1, 99, 99, 3]]))
     order = []
 
-    def measure(hf_model, actual, visual, tokens, prefill, decode, baseline, *, guided_first):
+    selected_baseline = "modelopt-triton" if latency_only else "modelopt"
+
+    def measure(hf_model, actual, visual, tokens, prefill, decode, baseline, *, guided_first,
+                return_generation=False):
         assert tuple(visual.tolist()) == (False, True, True, False)
-        assert (tokens, prefill, decode, baseline) == (16, .9, .3, "modelopt")
+        assert (tokens, prefill, decode, baseline) == (16, .9, .3, selected_baseline)
+        assert return_generation == latency_only
         order.append(guided_first)
         for _ in range(4):
             assert hf_model.generate(input_ids=actual["input_ids"], max_new_tokens=tokens) == 16
@@ -310,23 +315,29 @@ def test_suite_latency_generations_do_not_change_scored_prompt_counts(monkeypatc
         for arm, seconds in (("baseline", .4), ("guided", .2)):
             results[arm] = dict(first_token_seconds=seconds, decode_seconds=seconds,
                                 generation_seconds=2 * seconds, generated_tokens=tokens)
-        return dict(visual_prompt=True, results=results)
+        case = dict(visual_prompt=True, results=results)
+        return (case, 16) if return_generation else case
 
     def evaluate(**kwargs):
+        assert kwargs["predict_only"] == latency_only
         for ids in prompts:
-            assert model.model.generate(input_ids=ids, max_new_tokens=1) == 1
+            assert model.model.generate(input_ids=ids, max_new_tokens=1) == (16 if latency_only else 1)
         return {"results": {"gqa": {"exact_match,none": 1}}, "configs": {"gqa": {}},
                 "n-samples": {"gqa": {"effective": 2}}}
 
     monkeypatch.setattr(suite, "paired_guided_latency", measure)
     args = Namespace(comparison="combined", guided_backend="triton", start_layer=1,
-                     drop_percent=None, seed=7, tile_size=2, prefill_lambda=.9, decode_lambda=.3, limit=2)
+                     drop_percent=None, seed=7, tile_size=2, prefill_lambda=.9, decode_lambda=.3, limit=2,
+                     latency_only=latency_only)
     result = suite.evaluate_arm(model, args, "baseline", "gqa", tmp_path, evaluate, None, {},
                                 prepared_task=prepared,
-                                latency_protocol=dict(fixed_new_tokens=16, baseline="modelopt"))
-    assert calls == [1, 16, 16, 16, 16] * 2
+                                latency_protocol=dict(fixed_new_tokens=16, baseline=selected_baseline))
+    assert calls == ([16] * 4 if latency_only else [1, 16, 16, 16, 16]) * 2
     assert order == [False, True]
-    assert result["counts"]["visual_prompts"] == 2
+    if latency_only:
+        assert "metrics" not in result
+    else:
+        assert result["counts"]["visual_prompts"] == 2
     assert result["latency"]["requests"] == 2
     assert result["latency"]["speedup_p50"] == {"ttft": 2, "tpot": 2}
     assert "generate" not in vars(model.model)
@@ -507,14 +518,16 @@ def test_fixed_length_timing_separates_first_token_and_decode(monkeypatch):
     assert not model._forward_pre_hooks
 
 
-def test_paired_latency_warms_both_backends_and_restores_audit_state(monkeypatch):
+@pytest.mark.parametrize("baseline", ["modelopt", "modelopt-triton"])
+def test_paired_latency_warms_both_backends_and_restores_audit_state(monkeypatch, baseline):
     import binary_phase_controls as controls
 
     prior = object()
     modelopt = object()
     monkeypatch.setitem(study.ba.STATE, "qkv_hook", prior)
     monkeypatch.setitem(study.ba.STATE, "collect_stats", True)
-    monkeypatch.setattr(controls, "modelopt_attention", lambda *_: modelopt)
+    factory = "modelopt_triton_attention" if baseline == "modelopt-triton" else "modelopt_attention"
+    monkeypatch.setattr(controls, factory, lambda *_: modelopt)
     calls = []
 
     class Fused:
@@ -524,19 +537,47 @@ def test_paired_latency_warms_both_backends_and_restores_audit_state(monkeypatch
     def timed(model, inputs, tokens):
         assert not study.ba.STATE["collect_stats"]
         calls.append(study.ba.STATE["qkv_hook"])
-        return None, dict(first_token_seconds=.1, decode_seconds=.2, generation_seconds=.3)
+        return len(calls), dict(first_token_seconds=.1, decode_seconds=.2, generation_seconds=.3)
 
     monkeypatch.setitem(sys.modules, "triton_guided", Namespace(TritonGuidedAttention=Fused))
     monkeypatch.setattr(controls, "timed_generation", timed)
     model = Namespace(config=Namespace(text_config=Namespace(num_hidden_layers=28)))
-    result = controls.paired_guided_latency(
+    result, output = controls.paired_guided_latency(
         model, {"input_ids": torch.tensor([[1, 99]])}, torch.tensor([False, True]), 16,
-        .9, .3, "modelopt", guided_first=True,
+        .9, .3, baseline, guided_first=True, return_generation=True,
     )
     assert isinstance(calls[0], Fused) and isinstance(calls[2], Fused) and calls[0] is not calls[2]
     assert calls[1] is calls[3] is modelopt
+    assert output == 4
     assert result["results"]["baseline"]["generated_tokens"] == 16
     assert study.ba.STATE["qkv_hook"] is prior and study.ba.STATE["collect_stats"]
+
+
+def test_modelopt_triton_adapter_preserves_cache_layout_and_phase_thresholds(monkeypatch):
+    from binary_phase_controls import modelopt_triton_attention
+
+    calls = []
+
+    def attention(q, k, v, start, q_length, rows, **kwargs):
+        assert int(start) == 0 and int(q_length) == rows == q.shape[0]
+        assert k.shape == v.shape and k.shape[1] == 2 and q.shape[1] == 4
+        assert int(kwargs["b_seq_len_k"]) == kwargs["max_input_len_k"] == k.shape[0]
+        assert kwargs["softmax_scale"] == .125
+        calls.append((k.data_ptr(), kwargs["is_causal"], kwargs["skip_softmax_threshold"]))
+        return q
+
+    path = "modelopt.torch.kernels.common.attention.triton_fa"
+    monkeypatch.setitem(sys.modules, path, Namespace(attention=attention))
+    ids = torch.arange(5).unsqueeze(0)
+    hook = modelopt_triton_attention(.9, .3, dict(input_ids=ids, attention_mask=torch.ones_like(ids)), 3)
+    for phase, rows, keys, threshold in (("prefill", 5, 5, .9), ("decode", 1, 6, .3)):
+        query = torch.zeros(1, 4, rows, 64)
+        key = torch.zeros(1, 2, keys, 64)
+        output = hook(phase=phase, query=query, key=key, value=key.clone(), attention_mask=None, scaling=.125)
+        assert output.shape == (1, rows, 4, 64)
+        assert calls[-1] == (key.data_ptr(), phase == "prefill", threshold)
+    with pytest.raises(ValueError, match="unpadded"):
+        modelopt_triton_attention(.9, .3, dict(input_ids=ids, attention_mask=torch.zeros_like(ids)), 3)
 
 
 def test_prefill_drop_sweep_pairs_each_rate_and_scores_baseline(monkeypatch, tmp_path, capsys):

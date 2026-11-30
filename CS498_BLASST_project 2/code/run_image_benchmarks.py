@@ -311,13 +311,14 @@ def sampled_task(task, task_config, manager, limit, seed):
 def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_manager, reference_masks,
                  prepared_task=None, latency_protocol=None):
     comparison = args.comparison
+    latency_only = getattr(args, "latency_only", False)
     # lmms-eval 0.7.4 passes options positionally to visual callbacks with two parameters.
     task_config = prepared_task
     if task_config is None:
         task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
     use_triton = getattr(args, "guided_backend", "torch") == "triton" and arm in ("guided", "random")
     runs = []
-    if use_triton:
+    if use_triton and not latency_only:
         if prepared_task is None:
             from lmms_eval.evaluator import _enable_reentrant_filelocks
 
@@ -328,7 +329,7 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
         if not isinstance(decode_tokens, int) or decode_tokens < 1:
             raise ValueError(f"{task}: Triton audit requires a positive task max_new_tokens")
         runs.append(TritonRun(args, arm, reference_masks.setdefault("triton", {}), decode_tokens))
-    else:
+    elif not latency_only:
         for mode, runner in (("prefill", PrefillRun), ("decode", DecodeRun)):
             if (mode == "prefill" and comparison != "decode-only") or (
                 mode == "decode" and comparison in ("decode-only", "combined")
@@ -346,6 +347,7 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     ba.STATE["collect_stats"] = False
     measuring = False
     latency_cases = []
+    latency_prompt_ids = sha256()
     hf_model = model.model
     original_generate = None
     if arm == "baseline" and latency_protocol is not None:
@@ -354,19 +356,26 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
 
         def generate_with_latency(**inputs):
             nonlocal measuring
-            output = original_generate(**inputs)
-            if not measuring:
-                ids = inputs["input_ids"][0].cpu()
-                visual = visual_token_mask(ids, image_token_id=hf_model.config.image_token_id,
-                                           video_token_id=hf_model.config.video_token_id)
-                measuring = True
-                try:
-                    latency_cases.append(paired_guided_latency(
-                        hf_model, inputs, visual, latency_protocol["fixed_new_tokens"], args.prefill_lambda,
-                        args.decode_lambda, latency_protocol["baseline"], guided_first=bool(len(latency_cases) % 2),
-                    ))
-                finally:
-                    measuring = False
+            if measuring:
+                return original_generate(**inputs)
+            ids = inputs["input_ids"][0].cpu()
+            visual = visual_token_mask(ids, image_token_id=hf_model.config.image_token_id,
+                                       video_token_id=hf_model.config.video_token_id)
+            output = None if latency_only else original_generate(**inputs)
+            measuring = True
+            try:
+                options = {"return_generation": True} if latency_only else {}
+                case = paired_guided_latency(
+                    hf_model, inputs, visual, latency_protocol["fixed_new_tokens"], args.prefill_lambda,
+                    args.decode_lambda, latency_protocol["baseline"], guided_first=bool(len(latency_cases) % 2),
+                    **options,
+                )
+                if latency_only:
+                    case, output = case
+                    latency_prompt_ids.update(sha256(ids.numpy().tobytes()).hexdigest().encode())
+                latency_cases.append(case)
+            finally:
+                measuring = False
             return output
 
         hf_model.generate = generate_with_latency
@@ -376,11 +385,12 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
             for run in runs:
                 run.before_forward(module, positional, kwargs)
 
-    hook = hf_model.register_forward_pre_hook(before_forward, with_kwargs=True)
+    hook = hf_model.register_forward_pre_hook(before_forward, with_kwargs=True) if runs else None
     try:
         report = simple_evaluate(
             model=model, tasks=[task_config], task_manager=task_manager, batch_size=1, num_fewshot=0,
             limit=None if prepared_task is not None else args.limit, bootstrap_iters=0, log_samples=False,
+            predict_only=latency_only,
             gen_kwargs="max_new_tokens=128" if task == "vizwiz_vqa_val" else None,
             cli_args=SimpleNamespace(output_path=str(side_output), process_with_media=False),
             **EVAL_SEEDS,
@@ -388,7 +398,8 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
         for run in runs:
             run.finish_prompt()
     finally:
-        hook.remove()
+        if hook is not None:
+            hook.remove()
         if original_generate is not None:
             if owns_generate:
                 hf_model.generate = original_generate
@@ -398,6 +409,12 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
         ba.STATE["decode_visual_links"] = old_links
         ba.STATE["qkv_hook"] = old_hook
         ba.STATE["collect_stats"] = old_stats
+    if latency_only:
+        samples = report["n-samples"][task]
+        if len(latency_cases) != samples["effective"] or not any(case["visual_prompt"] for case in latency_cases):
+            raise RuntimeError(f"{task}: timing did not cover the expected prompts or received no images")
+        return dict(latency=guided_latency_summary(latency_cases, latency_protocol), latency_cases=latency_cases,
+                    prompt_sha256=latency_prompt_ids.hexdigest(), samples=samples)
     if not runs[0].counts["visual_prompts"]:
         raise RuntimeError(f"{task}: no image prompts reached BLASST")
     if arm == "random" and any(reference_masks.values()):
@@ -434,7 +451,8 @@ def main():
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="use Triton for both combined guided and matched random arms")
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
-    parser.add_argument("--latency-baseline", choices=("modelopt", "torch"), default="modelopt",
+    parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
+    parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
                         help="implementation of original BLASST for the latency comparison")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
                         help="square prefill tile size for post-blasst-tiles (default: 32)")
@@ -450,6 +468,8 @@ def main():
         parser.error("--guided-backend triton requires --comparison combined")
     if args.latency_tokens is not None and (not use_triton or args.latency_tokens < 2):
         parser.error("--latency-tokens requires --guided-backend triton and at least two tokens")
+    if args.latency_tokens is None and (args.latency_only or args.latency_baseline == "modelopt-triton"):
+        parser.error("the requested latency mode requires --latency-tokens")
     if decode_only and not args.benchmarks and args.limit is None:
         args.limit = 1000
     defaults = ANY_VOTE_BENCHMARKS if decode_only else BENCHMARKS
@@ -538,6 +558,8 @@ def main():
     if args.latency_tokens is None:
         settings.pop("latency_tokens")
         settings.pop("latency_baseline")
+    if not args.latency_only:
+        settings.pop("latency_only")
     if args.comparison == "post-blasst-tiles":
         settings["tile_size"] = args.tile_size
     settings["random_control"] = {
@@ -554,6 +576,9 @@ def main():
     if use_triton:
         result.update(triton_version=triton.__version__,
                       arm_backends={"baseline": "torch", "guided_torch": "torch", "guided": "triton", "random": "triton"})
+    if args.latency_only:
+        settings.pop("random_control")
+        result["arm_backends"] = {"baseline": args.latency_baseline, "guided": "triton"}
     fingerprint = sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()[:12]
     selection = ("seeded random subset of each task split" if args.sample_seed is not None
                  else "first examples in each task split")
@@ -575,6 +600,15 @@ def main():
                 sample_info["sampling_unit"] = "complete question pairs with at least one pair per category"
             elif task == "mmbench_en_dev_static":
                 sample_info["sampling_unit"] = "original questions with one option ordering each"
+        if args.latency_only:
+            print(f"Timing {name}", flush=True)
+            row = evaluate_arm(model, args, "baseline", task, output.parent / f"{output.stem}-details" / name,
+                               simple_evaluate, manager, {}, prepared_task=prepared_task,
+                               latency_protocol=latency_protocol)
+            result["benchmarks"][name] = dict(task=task, **sample_info, **row)
+            write_json(output, result)
+            print_guided_latency(row["latency"])
+            continue
         results = {}
         reference_masks = {}
         arms = ("baseline", "guided_torch", "guided", "random") if use_triton else ("baseline", "guided", "random")
@@ -662,6 +696,9 @@ def main():
                       f"{counts['vv_pairs_bypassed']:,} {kind} V→V pairs.")
             print(f"Reassigned {counts['dropped_rows_reassigned']:,} drops across "
                   f"{counts['gated_masks_changed']:,}/{counts['gated_masks']:,} nonempty masks.")
+    if args.latency_only:
+        print(f"Wrote benchmark report to {output}")
+        return
     print("Benchmark | Random (% of baseline) | Guided (% of baseline) | Winner")
     for name, row in result["benchmarks"].items():
         ratios = [row["arms"][arm]["percent_of_baseline"] for arm in ("random", "guided")]

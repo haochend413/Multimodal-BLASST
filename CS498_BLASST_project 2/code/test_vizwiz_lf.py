@@ -144,6 +144,52 @@ def test_vizwiz_lf_combined_timing_only_runs_guided_and_modelopt(tmp_path, monke
     assert report["speedup_vs_modelopt"] == {"ttft_p50": 2, "tpot_p50": 3}
 
 
+def test_vizwiz_lf_modelopt_triton_timing_only_uses_seeded_manifest(tmp_path, monkeypatch):
+    from random import Random
+
+    image = tmp_path / "image.jpg"
+    image.touch()
+    manifest, output = tmp_path / "manifest.json", tmp_path / "timing.json"
+    samples = [
+        dict(id=str(i), image=str(image), text_before="", question="What is shown?",
+             benchmark=dict(name="VizWiz-LF", question_id=i, question_text="What is shown?",
+                            reference_answers=["A red light."]))
+        for i in range(1, 6)
+    ]
+    manifest.write_text(json.dumps(dict(schema="blasst-benchmark-manifest-v1", samples=samples)))
+    monkeypatch.setattr(sys, "argv", [
+        "attention_study.py", "--benchmark", "vizwiz-lf", "--manifest", str(manifest),
+        "--binary-mask-study", "--combined-only", "--guided-backend", "triton", "--latency-only",
+        "--latency-tokens", "16", "--latency-baseline", "modelopt-triton", "--sample-count", "2",
+        "--sample-seed", "7", "--lambda", "0.9", "--decode-lambda", "0.3",
+        "--vqa-shards", "1", "--vqa-shard-index", "0", "--output", str(output),
+    ])
+    monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(attention_study, "guided_latency_protocol",
+                        lambda tokens, baseline: dict(fixed_new_tokens=tokens, baseline=baseline))
+    visited = []
+
+    def collect(args, _, benchmark, sample_id):
+        assert args.latency_only and not args.matched_random
+        assert args.latency_baseline == "modelopt-triton"
+        assert args.question == benchmark["question_text"] + "\n" + VIZWIZ_LF.instruction
+        visited.append(sample_id)
+        results = {arm: dict(first_token_seconds=seconds, decode_seconds=seconds, generation_seconds=2 * seconds,
+                             generated_tokens=args.latency_tokens)
+                   for arm, seconds in (("baseline", .4), ("guided", .2))}
+        return dict(latency=dict(prompt_tokens=20, visual_prompt=True, results=results))
+
+    monkeypatch.setattr(attention_study, "collect", collect)
+    attention_study.main()
+    report = json.loads(output.read_text())
+    Random(7).shuffle(samples)
+    assert visited == [sample["id"] for sample in samples[:2]]
+    assert report["latency"]["speedup_p50"] == {"ttft": 2, "tpot": 2}
+    assert "summary" not in report
+    attention_study.main()
+    assert len(visited) == 2
+
+
 @pytest.mark.parametrize("measure_latency", [False, True])
 def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_prefixes(tmp_path, monkeypatch,
                                                                                      measure_latency):

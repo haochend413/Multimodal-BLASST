@@ -204,6 +204,37 @@ def modelopt_attention(prefill_lambda, decode_lambda, tile):
     return forward
 
 
+def modelopt_triton_attention(prefill_lambda, decode_lambda, inputs, tokens):
+    """Adapt batch-one Qwen QKV to ModelOpt's fused, causal Triton kernel."""
+    from modelopt.torch.kernels.common.attention.triton_fa import attention
+
+    ids = inputs["input_ids"]
+    mask = inputs.get("attention_mask")
+    if ids.shape[0] != 1 or (mask is not None and (mask.shape != ids.shape or not (mask == 1).all())):
+        raise ValueError("ModelOpt Triton timing requires unpadded batch-one inputs")
+    prompt = ids.shape[-1]
+    lengths = torch.arange(prompt + tokens, dtype=torch.int32, device=ids.device)
+    start = lengths[:1]
+
+    def forward(*, phase, query, key, value, attention_mask, scaling, **_):
+        rows, keys = query.shape[-2], key.shape[-2]
+        decode = phase == "decode"
+        valid_length = rows == 1 and prompt < keys < len(lengths) if decode else rows == keys == prompt
+        if attention_mask is not None or not valid_length:
+            raise ValueError("ModelOpt Triton timing requires full causal prefill and single-token cached decode")
+        # The upstream kernel takes sequence/head strides directly, so QKV can stay in the HF cache layout.
+        q, k, v = (tensor[0].transpose(0, 1) for tensor in (query, key, value))
+        result = attention(
+            q, k, v, start, lengths[rows:rows + 1], rows,
+            is_causal=not decode, softmax_scale=scaling,
+            b_start_loc_k=start, b_seq_len_k=lengths[keys:keys + 1], max_input_len_k=keys,
+            skip_softmax_threshold=decode_lambda if decode else prefill_lambda,
+        )
+        return result.unsqueeze(0)
+
+    return forward
+
+
 def timed_generation(model, inputs, tokens):
     """Measure batch-one model.generate wall time with fixed output length."""
     input_ids = inputs["input_ids"]
@@ -253,7 +284,8 @@ def latency_summary(cases, variants):
     return summary
 
 
-def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_lambda, baseline, *, guided_first):
+def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_lambda, baseline, *, guided_first,
+                          return_generation=False):
     """Warm and time unchanged inputs with the baseline and unaudited Triton."""
     import blasst_attn as ba
     from triton_guided import TritonGuidedAttention
@@ -264,11 +296,16 @@ def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_
         decode_region_max=None, collect_stats=False, record=False,
     )
     original = {key: ba.STATE[key] for key in settings}
-    baseline_hook = modelopt_attention(prefill_lambda, decode_lambda, ba.TILE) if baseline == "modelopt" else None
+    baseline_hook = None
+    if baseline == "modelopt":
+        baseline_hook = modelopt_attention(prefill_lambda, decode_lambda, ba.TILE)
+    elif baseline == "modelopt-triton":
+        baseline_hook = modelopt_triton_attention(prefill_lambda, decode_lambda, inputs, tokens)
     has_visual = bool(visual.any())
     num_layers = model.config.text_config.num_hidden_layers
     order = ("guided", "baseline") if guided_first else ("baseline", "guided")
     result = {}
+    baseline_output = None
     try:
         ba.STATE.update(settings)
         for warmup in (True, False):
@@ -278,12 +315,15 @@ def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_
                     hook = TritonGuidedAttention(visual, num_layers, tokens, prefill_lambda, decode_lambda)
                 ba.STATE["qkv_hook"] = hook
                 with torch.inference_mode():
-                    _, elapsed = timed_generation(model, inputs, tokens)
+                    generated, elapsed = timed_generation(model, inputs, tokens)
                 if not warmup:
                     result[arm] = dict(elapsed, generated_tokens=tokens)
+                    if return_generation and arm == "baseline":
+                        baseline_output = generated
     finally:
         ba.STATE.update(original)
-    return dict(prompt_tokens=inputs["input_ids"].shape[-1], visual_prompt=has_visual, results=result)
+    case = dict(prompt_tokens=inputs["input_ids"].shape[-1], visual_prompt=has_visual, results=result)
+    return (case, baseline_output) if return_generation else case
 
 
 def guided_latency_summary(cases, protocol):
@@ -302,8 +342,12 @@ def guided_latency_protocol(tokens, baseline):
     protocol = dict(baseline=baseline, fixed_new_tokens=tokens, batch_size=1,
                     warmup_per_arm_per_prompt=1, arm_order="alternating", gpu=torch.cuda.get_device_name(),
                     text_only="same baseline for both arms")
-    if baseline == "modelopt":
+    if baseline in ("modelopt", "modelopt-triton"):
         protocol["modelopt_version"] = version("nvidia-modelopt")
+    if baseline == "modelopt-triton":
+        from modelopt.torch.kernels.common.attention import triton_fa
+
+        protocol["baseline_kernel"] = triton_fa.attention.__module__ + ".attention"
     return protocol
 
 
