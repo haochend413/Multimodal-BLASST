@@ -1,0 +1,223 @@
+{
+  "benchmark": "VizWiz-LF",
+  "source": {
+    "codex_chat": {
+      "title": "Summarize benchmark results",
+      "thread_id": "01a24fe4-0531-72f0-9037-485fc9b18cae"
+    },
+    "chart_file": ".codex/visualizations/2026/12/07/01a24fe4-0531-72f0-9037-485fc9b18cae/downloaded-blasst-results.html",
+    "chart_id": "downloaded-vizwiz-sweep",
+    "original_result_directory": "blasst-results/vizwiz-lf/"
+  },
+  "recovered_fields": [
+    "prefill_lambda",
+    "decode_lambda",
+    "guided_rouge_l",
+    "matched_random_rouge_l",
+    "guided_minus_random_rouge_l",
+    "prompts"
+  ],
+  "same_prompts_across_configurations": true,
+  "configurations": [
+    {
+      "prefill_lambda": 0.1,
+      "decode_lambda": 0.1,
+      "guided_rouge_l": 17.13096485875186,
+      "matched_random_rouge_l": 16.389572596232195,
+      "guided_minus_random_rouge_l": 0.7413922625196641,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.1,
+      "decode_lambda": 0.3,
+      "guided_rouge_l": 17.717251563937214,
+      "matched_random_rouge_l": 16.53073554611533,
+      "guided_minus_random_rouge_l": 1.1865160178218837,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.1,
+      "decode_lambda": 0.5,
+      "guided_rouge_l": 17.90222903644288,
+      "matched_random_rouge_l": 17.25521496090687,
+      "guided_minus_random_rouge_l": 0.6470140755360099,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.1,
+      "decode_lambda": 0.7,
+      "guided_rouge_l": 17.347357005285367,
+      "matched_random_rouge_l": 17.597325662204923,
+      "guided_minus_random_rouge_l": -0.24996865691955605,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.1,
+      "decode_lambda": 0.9,
+      "guided_rouge_l": 17.85497456955123,
+      "matched_random_rouge_l": 17.38660755827342,
+      "guided_minus_random_rouge_l": 0.4683670112778131,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.3,
+      "decode_lambda": 0.1,
+      "guided_rouge_l": 17.192623650059694,
+      "matched_random_rouge_l": 15.889325368883968,
+      "guided_minus_random_rouge_l": 1.303298281175726,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.3,
+      "decode_lambda": 0.3,
+      "guided_rouge_l": 16.82223279468898,
+      "matched_random_rouge_l": 16.020943781070038,
+      "guided_minus_random_rouge_l": 0.8012890136189412,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.3,
+      "decode_lambda": 0.5,
+      "guided_rouge_l": 18.07366586629269,
+      "matched_random_rouge_l": 16.47074124522506,
+      "guided_minus_random_rouge_l": 1.6029246210676291,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.3,
+      "decode_lambda": 0.7,
+      "guided_rouge_l": 17.216388913307174,
+      "matched_random_rouge_l": 16.78348711787097,
+      "guided_minus_random_rouge_l": 0.4329017954362051,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.3,
+      "decode_lambda": 0.9,
+      "guided_rouge_l": 17.37803659882922,
+      "matched_random_rouge_l": 16.54950867062303,
+      "guided_minus_random_rouge_l": 0.8285279282061886,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.5,
+      "decode_lambda": 0.1,
+      "guided_rouge_l": 16.782275504604183,
+      "matched_random_rouge_l": 15.352642688148759,
+      "guided_minus_random_rouge_l": 1.429632816455424,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.5,
+      "decode_lambda": 0.3,
+      "guided_rouge_l": 17.736677675146645,
+      "matched_random_rouge_l": 16.55098296876302,
+      "guided_minus_random_rouge_l": 1.1856947063836252,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.5,
+      "decode_lambda": 0.5,
+      "guided_rouge_l": 16.839674816058583,
+      "matched_random_rouge_l": 15.75745030294183,
+      "guided_minus_random_rouge_l": 1.0822245131167527,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.5,
+      "decode_lambda": 0.7,
+      "guided_rouge_l": 16.331100497574376,
+      "matched_random_rouge_l": 16.470883863318807,
+      "guided_minus_random_rouge_l": -0.13978336574443162,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.5,
+      "decode_lambda": 0.9,
+      "guided_rouge_l": 16.908807300419873,
+      "matched_random_rouge_l": 16.422661020159424,
+      "guided_minus_random_rouge_l": 0.48614628026044926,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.7,
+      "decode_lambda": 0.1,
+      "guided_rouge_l": 17.682709120997256,
+      "matched_random_rouge_l": 15.656290996839505,
+      "guided_minus_random_rouge_l": 2.0264181241577504,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.7,
+      "decode_lambda": 0.3,
+      "guided_rouge_l": 16.8088566756702,
+      "matched_random_rouge_l": 16.81399541967172,
+      "guided_minus_random_rouge_l": -0.005138744001520479,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.7,
+      "decode_lambda": 0.5,
+      "guided_rouge_l": 16.85086087677093,
+      "matched_random_rouge_l": 15.676319892561699,
+      "guided_minus_random_rouge_l": 1.1745409842092318,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.7,
+      "decode_lambda": 0.7,
+      "guided_rouge_l": 17.254228111335546,
+      "matched_random_rouge_l": 16.463682396769034,
+      "guided_minus_random_rouge_l": 0.7905457145665125,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.7,
+      "decode_lambda": 0.9,
+      "guided_rouge_l": 16.94332257888473,
+      "matched_random_rouge_l": 16.218440979347697,
+      "guided_minus_random_rouge_l": 0.7248815995370315,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.9,
+      "decode_lambda": 0.1,
+      "guided_rouge_l": 17.00518072335689,
+      "matched_random_rouge_l": 15.887385070228532,
+      "guided_minus_random_rouge_l": 1.1177956531283577,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.9,
+      "decode_lambda": 0.3,
+      "guided_rouge_l": 17.6376841135053,
+      "matched_random_rouge_l": 15.713890015449186,
+      "guided_minus_random_rouge_l": 1.9237940980561152,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.9,
+      "decode_lambda": 0.5,
+      "guided_rouge_l": 15.478198538890931,
+      "matched_random_rouge_l": 15.767044701838495,
+      "guided_minus_random_rouge_l": -0.28884616294756427,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.9,
+      "decode_lambda": 0.7,
+      "guided_rouge_l": 17.41735448193048,
+      "matched_random_rouge_l": 16.29420304051495,
+      "guided_minus_random_rouge_l": 1.12315144141553,
+      "prompts": 20
+    },
+    {
+      "prefill_lambda": 0.9,
+      "decode_lambda": 0.9,
+      "guided_rouge_l": 16.82385394182885,
+      "matched_random_rouge_l": 16.0669350018714,
+      "guided_minus_random_rouge_l": 0.7569189399574512,
+      "prompts": 20
+    }
+  ]
+}

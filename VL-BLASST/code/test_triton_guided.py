@@ -111,3 +111,75 @@ def test_combined_triton_preserves_visual_votes_and_decode_links(monkeypatch, ma
         trace["decode_visual_links"]["decode_visual_keys_bypassed"]
     )
     assert replay.keys_reassigned == ref_random.keys_reassigned > 0
+
+
+@pytest.mark.parametrize("kv_splits", [1, 4])
+def test_whole_tile_gate_matches_query_replay_and_decode_history(monkeypatch, kv_splits):
+    triton = pytest.importorskip("triton")
+    interpreter = triton.knobs.runtime.interpret
+    if not interpreter and not torch.cuda.is_available():
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+    import triton_guided as kernels
+
+    tile, n, layers, tokens, heads, dim = 32, 127, 3, 4, 2, 64
+    monkeypatch.setattr(kernels, "TILE", tile)
+    monkeypatch.setattr(kernels, "GUIDED_KV_SPLIT_MIN_TOKENS", n + 1)
+    monkeypatch.setattr(ba, "TILE", tile)
+    device = "cpu" if interpreter else "cuda"
+    dtype = torch.float16
+    visual = torch.zeros(n, dtype=torch.bool)
+    visual[8:72] = True
+    drops = {0: [], 1: list(range(8, 72)), 2: [*range(8, 32), *range(64, 72)]}
+    ref_gate = TVGuidedVV(visual, tile, None, token_gate="whole", replay=drops)
+    ref_budgets = DecodeBudgets()
+    ref_links = DecodeVisualLinks(visual, tile, extend_history=True, budgets=ref_budgets)
+    for name, item in dict(tv_guided_vv=ref_gate, decode_visual_links=ref_links, qkv_hook=None,
+                           collect_stats=False, ln_lam=math.log(.9), decode_override=True,
+                           decode_lam=.9, decode_enabled=True).items():
+        monkeypatch.setitem(ba.STATE, name, item)
+    fused = kernels.TritonGuidedAttention(
+        visual, layers, tokens, .9, .9, audit=True, kv_splits=kv_splits, tile_vote_fraction=.75,
+    )
+
+    keys = [torch.zeros((1, heads, n + tokens - 1, dim), device=device, dtype=dtype) for _ in range(layers)]
+    for layer, key in enumerate(keys):
+        key[..., 0] = 4
+        key[:, :, 8:72, 0] = -4
+        key[:, 0, 32:64, 0] = 4
+        if layer == 1:
+            key[:, 1, 32:64, 0] = 4
+    generator = torch.Generator().manual_seed(24)
+    value = torch.randn(keys[0].shape, generator=generator).to(device, dtype)
+    for step in range(tokens):
+        length = n + step
+        query = torch.zeros((1, heads, 1 if step else n, dim), device=device, dtype=dtype)
+        query[..., 0] = 1
+        mask = None
+        if step == 2:
+            mask = torch.ones((1, heads, 1, length), device=device, dtype=torch.bool)
+            mask[:, 0, :, 72:127] = False
+            mask[:, 0, :, 77] = True
+        for layer, key in enumerate(keys):
+            k, v = key[..., :length, :], value[..., :length, :]
+            ref, _ = ba.blasst_attention_forward(SimpleNamespace(layer_idx=layer), query, k, v, mask, scaling=1.)
+            out = fused(layer=layer, phase="decode" if step else "prefill", query=query,
+                        key=k, value=v, attention_mask=mask, scaling=1.)
+            torch.testing.assert_close(out, ref, atol=.005, rtol=.02)
+            if not step and drops[layer]:
+                assert torch.count_nonzero(out[:, drops[layer]]) == 0
+            for block in range(length // tile):
+                first, end = block * tile, (block + 1) * tile
+                history = fused.links[layer][:, first:end]
+                bits = torch.arange((n + tile - 1) // tile, device=device)
+                unpacked = (history[..., None] >> bits & 1).bool()
+                aggregate = (fused.tile_links[layer][:, block, None] >> bits & 1).bool()
+                assert torch.equal(aggregate, unpacked.any(dim=1))
+                assert torch.equal(fused.tile_seen[layer][:, block], fused.seen[layer][:, first:end].any(dim=1))
+    trace = fused.audit_result()
+    assert trace["prefill_gate"] == drops
+    assert trace["tv_guided_vv"]["triton_prefill_visual_query_tiles"] == 3
+    assert trace["tv_guided_vv"]["triton_prefill_visual_query_tiles_skipped"] == 1
+    assert trace["tv_guided_vv"]["triton_prefill_qk_tiles_bypassed"] == 2 * heads
+    assert trace["tv_guided_vv"]["triton_prefill_half_height_qk_tiles"] == 2 * heads
+    assert trace["tv_guided_vv"]["vt_pairs_bypassed"] > 0
+    assert trace["decode_budgets"].steps == ref_budgets.steps

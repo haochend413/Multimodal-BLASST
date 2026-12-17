@@ -191,14 +191,16 @@ def test_image_benchmark_decode_only_preserves_prefill_and_matches_shared_decode
     assert stats["random"]["guided_only_head_steps"] == 0
 
 
-@pytest.mark.parametrize("backend", ["torch", "triton"])
-def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monkeypatch, tmp_path, backend):
+@pytest.mark.parametrize("backend,tile_gate", [("torch", False), ("triton", False), ("triton", True)])
+def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monkeypatch, tmp_path, backend, tile_gate):
     ba = study.ba
     monkeypatch.setattr(ba, "TILE", 2)
     for key in ("ln_lam", "decode_override", "decode_lam", "decode_enabled"):
         monkeypatch.setitem(ba.STATE, key, ba.STATE[key])
     args = Namespace(comparison="combined", guided_backend=backend, start_layer=1, drop_percent=None, seed=7, tile_size=2,
                      prefill_lambda=.9, decode_lambda=.9, limit=1)
+    if tile_gate:
+        args.prefill_tile_vote_fraction = .25
     ids = torch.tensor([[1, 2, 99, 99, 99, 99, 3, 4]])
     q = torch.ones(1, 1, 8, 1)
     k = torch.tensor([2., 2., 6., 6., 0., 0., 2., 2.]).view_as(q)
@@ -217,9 +219,14 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
     prepared = Namespace(config=Namespace(generation_kwargs={"max_new_tokens": 2}))
     model = Namespace(model=Model())
 
+    seen_thresholds = []
+
     class Fused:
         def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
-                     *, audit, prefill_replay, decode_replay):
+                     *, audit, prefill_replay, decode_replay, tile_vote_fraction=None):
+            seen_thresholds.append(tile_vote_fraction)
+            if tile_vote_fraction is not None and prefill_replay is not None:
+                assert prefill_replay[1] in ([2, 3], [4, 5])
             assert audit and decode_tokens == 2 and layers == 2
             assert prefill_lambda == decode_lambda == .9
             self.prompt = len(visual)
@@ -260,8 +267,8 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
     replay = {}
     results = {
         arm: evaluate_arm(model, args, arm, "gqa", tmp_path, evaluate, None, replay, prepared_task=prepared)
-        for arm in (("baseline", "guided_torch", "guided", "random") if backend == "triton"
-                    else ("baseline", "guided", "random"))
+        for arm in (("baseline", "guided_row" if tile_gate else "guided_torch", "guided", "random")
+                    if backend == "triton" else ("baseline", "guided", "random"))
     }
     guided, random = (results[arm]["counts"] for arm in ("guided", "random"))
     assert len({result["prompt_sha256"] for result in results.values()}) == 1
@@ -271,7 +278,11 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
     assert all(not masks for masks in replay.values())
     if backend == "triton":
         assert guided["triton_prefill_qk_tiles_bypassed"] == random["triton_prefill_qk_tiles_bypassed"] == 1
-        assert "triton_prefill_qk_tiles_bypassed" not in results["guided_torch"]["counts"]
+        if tile_gate:
+            assert seen_thresholds == [None, .25, .25]
+            assert results["guided_row"]["counts"]["triton_prefill_qk_tiles_bypassed"] == 1
+        else:
+            assert "triton_prefill_qk_tiles_bypassed" not in results["guided_torch"]["counts"]
 
 
 @pytest.mark.parametrize("latency_only,selected_baseline", [
@@ -739,3 +750,23 @@ def test_decode_drop_sweep_pairs_each_rate_and_reports_realized_budget(monkeypat
     assert report["decode_tv_drop_sweep"] == [5, 99.9]
     assert report["summary"]["decode_drop_99.9"]["decode_visual_key_drop_pct"] == 100 * 100 / 101
     assert report["summary"]["decode_drop_99.9_random"]["vqa_delta_vs_guided_pp"] == 0
+
+
+def test_random_prefill_tiles_match_whole_group_geometry():
+    from run_image_benchmarks import sample_prefill_tiles
+
+    visual = torch.tensor([
+        True, False, True, False,
+        True, True, True, True,
+        True, True, True, True,
+        False, True, True, False,
+        True, True,
+    ])
+    groups = [{0, 2}, {4, 5, 6, 7}, {8, 9, 10, 11}, {13, 14}, {16, 17}]
+    guided = groups[0] | groups[1] | groups[4]
+    for seed in range(8):
+        sampled = set(sample_prefill_tiles(visual, guided, Random(seed), 4))
+        assert all(not (sampled & group) or group <= sampled for group in groups)
+        assert len(sampled) == len(guided)
+        assert groups[4] <= sampled
+        assert sum(group <= sampled for group in groups[1:3]) == 1

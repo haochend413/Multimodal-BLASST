@@ -1,0 +1,49 @@
+{
+  "benchmark": "VizWiz-LF",
+  "gpu": "NVIDIA A40",
+  "batch_size": 1,
+  "timed_prompts": 20,
+  "fixed_new_tokens": 16,
+  "prefill_lambda": 0.9,
+  "decode_lambda": 0.3,
+  "sample_seed": 7,
+  "source": {
+    "codex_chat": {
+      "title": "Summarize benchmark results",
+      "thread_id": "01a24fe4-0531-72f0-9037-485fc9b18cae"
+    },
+    "chart_file": ".codex/visualizations/2026/12/07/01a24fe4-0531-72f0-9037-485fc9b18cae/downloaded-blasst-results.html",
+    "chart_id": "downloaded-blasst-latency",
+    "original_result_file": "blasst-results/triton-vs-modelopt/accuracy-latency-skips/pilot20/VizWiz-LF.json",
+    "recovery": "Median timing from the chart and aggregate accuracy and work counters from archived command output."
+  },
+  "median_generation_ms": {
+    "modelopt_triton_blasst": 1151.872307062149,
+    "guided_triton": 1098.6837400123477
+  },
+  "median_generation_latency_reduction_fraction": 0.04617574945043934,
+  "accuracy_run_summary": {
+    "baseline": {
+      "rouge_l": 18.6534
+    },
+    "guided_pytorch": {
+      "rouge_l": 18.2316,
+      "prefill_vv_qk_bypass_pct": 92.1908,
+      "decode_visual_key_drop_pct": 42.5677
+    },
+    "guided_triton": {
+      "rouge_l": 17.3625,
+      "prefill_visual_row_drop_pct": 95.2354,
+      "prefill_vv_logical_mask_pct": 92.2377,
+      "triton_prefill_qk_tile_bypass_pct": 13.2512,
+      "decode_visual_key_drop_pct": 42.5579
+    },
+    "matched_random": {
+      "rouge_l": 18.0725,
+      "prefill_visual_row_drop_pct": 95.2354,
+      "prefill_vv_logical_mask_pct": 91.9478,
+      "triton_prefill_qk_tile_bypass_pct": 10.049,
+      "decode_visual_key_drop_pct": 42.5974
+    }
+  }
+}

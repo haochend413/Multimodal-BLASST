@@ -214,6 +214,31 @@ def accumulate_decode_replay(counts, budgets):
     )
 
 
+def triton_options(args):
+    options = guided_kernel_options(args)
+    if hasattr(args, "prefill_tile_vote_fraction"):
+        options["tile_vote_fraction"] = args.prefill_tile_vote_fraction
+    return options
+
+
+def sample_prefill_tiles(visual, guided_rows, rng, tile_size):
+    """Sample whole tile groups with matching visual widths and mixed/pure geometry."""
+    groups = defaultdict(list)
+    positions = {}
+    for tile, chunk in enumerate(visual.split(tile_size)):
+        rows = (chunk.nonzero().flatten() + tile * tile_size).tolist()
+        if rows:
+            geometry = len(chunk), len(rows)
+            groups[geometry].append(tile)
+            positions[tile] = rows
+    guided_tiles = {position // tile_size for position in guided_rows}
+    return sorted(
+        position for candidates in groups.values()
+        for tile in rng.sample(candidates, len(guided_tiles.intersection(candidates)))
+        for position in positions[tile]
+    )
+
+
 class TritonRun(PrefillRun):
     def __init__(self, args, arm, reference_masks, decode_tokens):
         super().__init__(args, arm, reference_masks)
@@ -225,6 +250,9 @@ class TritonRun(PrefillRun):
     def start_visual_prompt(self, visual, prompt_number, drop_seed):
         from triton_guided import TritonGuidedAttention
 
+        options = triton_options(self.args)
+        if self.arm == "guided_row":
+            options.pop("tile_vote_fraction")
         prefill_replay, decode_replay = None, None
         if self.arm == "random":
             guided_key, packed = self.reference_masks.pop(prompt_number, (None, None))
@@ -232,8 +260,13 @@ class TritonRun(PrefillRun):
                 raise RuntimeError(f"Random arm did not receive the same visual prompt {prompt_number} as guided")
             prefill, decode = json.loads(zlib.decompress(packed))
             positions = visual.nonzero().flatten().tolist()
-            prefill_replay = {int(layer): Random(f"{drop_seed}:{layer}:any-vote").sample(positions, len(rows))
-                              for layer, rows in prefill.items()}
+            prefill_replay = {}
+            for layer, rows in prefill.items():
+                rng = Random(f"{drop_seed}:{layer}:any-vote")
+                prefill_replay[int(layer)] = (
+                    sample_prefill_tiles(visual, rows, rng, self.tile_size) if "tile_vote_fraction" in options
+                    else rng.sample(positions, len(rows))
+                )
             self.counts["dropped_rows_reassigned"] += sum(
                 len(set(rows) - set(prefill[str(layer)])) for layer, rows in prefill_replay.items()
             )
@@ -243,7 +276,7 @@ class TritonRun(PrefillRun):
         self.policy = TritonGuidedAttention(
             visual, self.num_layers, self.decode_tokens, self.args.prefill_lambda, self.args.decode_lambda,
             audit=True, prefill_replay=prefill_replay, decode_replay=decode_replay,
-            **guided_kernel_options(self.args),
+            **options,
         )
         ba.STATE["qkv_hook"] = self.policy
 
@@ -262,7 +295,7 @@ class TritonRun(PrefillRun):
         if self.arm == "guided":
             packed = zlib.compress(json.dumps((trace["prefill_gate"], budgets.steps), separators=(",", ":")).encode())
             self.reference_masks[self.counts["visual_prompts"]] = self.prompt_key, packed
-        else:
+        elif self.arm == "random":
             accumulate_decode_replay(self.counts, budgets)
         self.policy = None
         ba.STATE["qkv_hook"] = None
@@ -322,7 +355,7 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     task_config = prepared_task
     if task_config is None:
         task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
-    use_triton = getattr(args, "guided_backend", "torch") == "triton" and arm in ("guided", "random")
+    use_triton = getattr(args, "guided_backend", "torch") == "triton" and arm in ("guided", "guided_row", "random")
     runs = []
     if use_triton and not latency_only:
         if prepared_task is None:
@@ -386,7 +419,7 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
                 return output
             measuring = True
             try:
-                options = guided_kernel_options(args)
+                options = triton_options(args)
                 if latency_only:
                     options["return_generation"] = True
                 case = paired_guided_latency(
@@ -490,10 +523,12 @@ def main():
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="use Triton for both combined guided and matched random arms")
     add_guided_kernel_arguments(parser)
+    parser.add_argument("--prefill-tile-vote-fraction", type=float, default=argparse.SUPPRESS,
+                        help="gate all visual queries in tiles below this previous-layer vote fraction (0 to 1)")
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
     parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
-    parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
-                        help="implementation of original BLASST for the latency comparison")
+    parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch", "triton-row"), default="modelopt",
+                        help="baseline implementation for the latency comparison")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
                         help="square prefill tile size for post-blasst-tiles (default: 32)")
     parser.add_argument("--limit", type=int, help="pilot size per task; MME requires full question pairs")
@@ -508,6 +543,11 @@ def main():
         parser.error("--guided-backend triton requires --comparison combined")
     if guided_kernel_options(args) and not use_triton:
         parser.error("guided kernel tuning options require --guided-backend triton")
+    tile_gate = hasattr(args, "prefill_tile_vote_fraction")
+    if tile_gate and (not use_triton or not 0 <= args.prefill_tile_vote_fraction <= 1):
+        parser.error("--prefill-tile-vote-fraction requires Triton combined mode and a fraction from 0 to 1")
+    if args.latency_baseline == "triton-row" and (not tile_gate or args.latency_tokens is None):
+        parser.error("--latency-baseline triton-row requires --prefill-tile-vote-fraction and --latency-tokens")
     if args.latency_tokens is not None and (not use_triton or args.latency_tokens < 2):
         parser.error("--latency-tokens requires --guided-backend triton and at least two tokens")
     if args.latency_tokens is None and (args.latency_only or args.latency_baseline == "modelopt-triton"):
@@ -567,7 +607,7 @@ def main():
     if args.latency_tokens is not None:
         try:
             latency_protocol = guided_latency_protocol(args.latency_tokens, args.latency_baseline,
-                                                        **guided_kernel_options(args))
+                                                        **triton_options(args))
         except ImportError as error:
             parser.error(f"install nvidia-modelopt for the ModelOpt latency baseline ({error})")
 
@@ -614,11 +654,16 @@ def main():
         "decode-only": "matched_decode_visual_key_counts",
         "combined": "matched_prefill_visual_rows_and_decode_visual_keys",
     }[args.comparison]
+    if tile_gate:
+        settings["random_control"] = "matched_prefill_visual_tile_geometry_and_decode_visual_keys"
     result = dict(settings=settings, lmms_eval_version=version("lmms_eval"),
                   transformers_version=version("transformers"), requested_benchmarks=benchmarks, benchmarks={})
     if use_triton:
         result.update(triton_version=triton.__version__,
                       arm_backends={"baseline": "torch", "guided_torch": "torch", "guided": "triton", "random": "triton"})
+        if tile_gate:
+            result["arm_backends"]["guided_row"] = "triton"
+            result["arm_backends"].pop("guided_torch")
         if args.latency_tokens is not None and args.latency_baseline == "modelopt-triton":
             result["arm_backends"]["baseline"] = "modelopt-triton"
     if args.latency_only:
@@ -656,7 +701,10 @@ def main():
             continue
         results = {}
         reference_masks = {}
-        arms = ("baseline", "guided_torch", "guided", "random") if use_triton else ("baseline", "guided", "random")
+        if use_triton:
+            arms = ("baseline", "guided_row" if tile_gate else "guided_torch", "guided", "random")
+        else:
+            arms = ("baseline", "guided", "random")
         for arm in arms:
             print(f"Evaluating {name} / {arm}", flush=True)
             side_output = output.parent / f"{output.stem}-details" / name / arm

@@ -310,6 +310,30 @@ matched random. MME samples 25 complete pairs with all categories represented.
 The report includes actual prefill QK tiles skipped and visual decode key
 and tile counts for both Triton arms.
 
+To compare whole visual query tile gating with the existing Triton row gate:
+
+```bash
+python code/run_image_benchmarks.py POPE --comparison combined --guided-backend triton \
+  --prefill-tile-vote-fraction 0.25 --limit 20 \
+  --latency-tokens 16 --latency-baseline triton-row
+```
+
+Layer 0 runs all queries. In later layers, a tile drops its visual queries
+when the previous layer's T→V vote fraction falls below the supplied threshold.
+Each eligible head and text query tile contributes one observation. An
+observation votes to keep a visual tile when any of its visible T→V pairs
+passes the prefill λ cutoff. Tiles with no eligible observations stay active.
+A dropped pure-visual tile bypasses all attention work before loading Q or
+entering the KV loop. Mixed tiles run only their remaining text queries,
+using a half-height tensor-core block when those queries fit. The model
+still computes QKV projections, and all positions remain in the KV cache.
+
+Decode unions packed tile history and consults individual positions when only
+some of a text tile's history is visible. The accuracy report includes the
+Triton row gate and a random control matched on tile geometry and decode key
+counts. The timing pass compares the two Triton gates directly when
+`--latency-baseline triton-row` is set.
+
 Add `--latency-tokens 16` to also measure TTFT and TPOT on the same processed
 prompts. The accuracy arms keep the task's generation settings. The timed
 pass uses a fixed output length, warms up both arms on each prompt, and

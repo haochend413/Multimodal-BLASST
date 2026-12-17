@@ -1,0 +1,728 @@
+\documentclass{article}
+\usepackage{iclr2027_conference,times}
+
+\input{math_commands.tex}
+\newcommand{\haochen}[1]{\textcolor{teal}{[Haochen: #1]}}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+
+\title{Dynamic Block-Level Visual Token Pruning via Softmax Thresholding}
+
+\author{Haochen Ding, Kevin Yang, Yifei Li, Lucas Cai}
+\date{December 2026}
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+
+\iclrfinalcopy % Uncomment for the camera-ready version.
+\begin{document}
+
+\maketitle
+\lhead{Final Report for CS 498: Machine Learning Systems}
+\begin{abstract}
+Vision-language models (VLMs) encode high-resolution images and videos into long sequences of visual tokens, intensifying the quadratic compute bottleneck during prefill and the memory-bandwidth bottleneck of key--value (KV) cache reads during autoregressive decoding. Existing VLM token-pruning methods either permanently evict visual tokens during prefill—risking irreversible information loss—or require auxiliary salience-scoring passes and positional re-indexing, whereas block-sparse attention methods such as BLASST still compute every query--key (\(QK^\top\)) tile product before deciding whether to skip downstream work. We present a training-free, cross-modality guided block-sparse attention method that reuses the online softmax scores and skip decisions already produced by BLASST to bypass redundant \(QK^\top\) computations altogether. Decoupling sparsity across inference stages, our method uses text-to-vision attention during prefill to vote on salient visual keys, gating redundant vision-to-vision query updates in the next layer while recording compact text-to-vision block associations. During decoding, the current query's attention to earlier text tiles dynamically selects which cached visual key blocks to load and score, keeping the full visual KV cache intact without token eviction or rotary embedding adjustments. Implemented via custom Triton kernels atop ModelOpt's tiled online-softmax pipeline and evaluated on Qwen2.5-VL-7B-Instruct on an NVIDIA GH200 GPU, our approach reduces median time per output token across sampled prompts from seven image benchmarks, achieving \(1.06\times\)--\(1.09\times\) speedups over ModelOpt's fused Triton skip-softmax baseline while trading off accuracy on six of the nine evaluation tasks.
+\end{abstract}
+
+\section{Introduction}
+
+Vision-language models (VLMs) can read documents, interpret diagrams, and
+answer questions about images and video. A high-resolution image can add
+hundreds or thousands of visual tokens to a prompt. These tokens increase
+the number of attention interactions during prefill and enlarge the
+key--value (KV) cache. During autoregressive decoding, each new token can
+attend to the cached visual keys and values, adding to memory traffic.
+Reducing the number of visual tokens processed by each attention operation
+can therefore lower inference costs in both phases.
+
+Recent methods exploit differences in how much visual tokens contribute to
+a model's answer. FastV~\citep{fastv} uses early-layer attention scores to
+prune visual tokens in later layers, and SparseVLM~\citep{sparsevlm} uses
+relevant text tokens to guide layer-wise visual pruning.
+SparseVILA~\citep{sparsevila} applies query-agnostic pruning during
+prefill and retrieves query-relevant visual tokens during decoding.
+
+BLASST~\citep{blasst} exploits attention sparsity dynamically at block
+granularity. After computing a query--key tile, the kernel compares each
+row's maximum score in the tile with its running maximum from online
+softmax. If every valid row falls below the relative threshold, the
+kernel skips the remaining attention work for that tile. The decision
+therefore still requires computing \(QK^\top\) for every candidate tile.
+
+We use BLASST's attention statistics and keep decisions as signals for
+visual relevance. These signals are already available during attention.
+We use text-to-vision associations derived from them to identify visual
+interactions that can be skipped before computing their query--key
+products.
+
+During prefill, we identify visual keys that receive sufficient attention
+from text. The corresponding visual query rows remain eligible for
+vision-to-vision updates in the next layer. We also record which visual
+key blocks are associated with each text position for use in decoding.
+
+During decoding, we first score text keys for the current query. We
+then use the associations recorded for the retained text positions to
+select visual key blocks to score. The visual keys and values remain
+in the cache for later steps.
+
+Our central insight is that attention computed in one modality region
+can guide which interactions to compute in another. We evaluate this
+idea on Qwen2.5-VL-7B-Instruct against original BLASST and a
+matched-budget random selector to measure the latency and accuracy
+trade-off and assess the value of text-guided selection.
+\section{Related Work}
+\label{sec:related_work}
+
+\subsection{Visual Token and Computation Redundancy}
+
+Visual redundancy in vision-language models (VLMs) arises from
+both overlapping information across visual tokens and the limited
+contribution of visual computations to language generation.
+FastV~\citep{fastv} exploits attention patterns in early layers
+to identify and discard less important visual tokens in subsequent
+layers.
+SparseVLM~\citep{sparsevlm} further leverages relevant text tokens
+to estimate visual token importance and adaptively determines
+layer-wise pruning ratios.
+Recent work incorporates complementary signals beyond attention
+scores to preserve visual information.
+CoIn~\citep{coin} balances local informativeness with global
+feature coverage through greedy subset selection, while
+MVP-Token~\citep{mvptoken} learns token importance from multiple
+pruning perspectives through a separately trained scorer.
+
+Another line of work investigates whether visual representations
+need to be updated at every transformer layer.
+ShortV~\citep{shortv} identifies layers with limited contributions
+to visual representations and freezes visual token updates in
+these layers.
+V-Skip~\citep{vskip} selectively bypasses redundant visual
+self-attention modules while retaining visual tokens.
+VISOR~\citep{visor} dynamically allocates visual self-attention
+according to input difficulty, while ViCA~\citep{vica} introduces
+an architecture in which visual tokens bypass self-attention and
+feed-forward layers and interact with text through cross-attention
+at selected layers.
+These studies suggest that visual information can be preserved
+without densely computing all visual interactions.
+
+\subsection{Sparse Attention Algorithms}
+
+Sparse attention algorithms reduce the computational and memory
+costs of attention by identifying and skipping interactions
+with negligible contributions to the attention output.
+XAttention~\citep{xattention} estimates block importance using
+antidiagonal scores, while SpargeAttention~\citep{spargeattention}
+combines approximate attention prediction with an online
+softmax-aware filtering mechanism.
+For decoding, Quest~\citep{quest} estimates the relevance of
+key-value cache pages to the current query, allowing selective
+cache access.
+In the multimodal setting, MMInference~\citep{mminference}
+identifies modality-specific attention sparsity patterns and
+exploits them through modality-aware permutation and sparse
+attention computation.
+
+BLASST~\citep{blasst} introduces a training-free block
+sparsification mechanism that directly leverages statistics
+available during online softmax.
+By comparing the row maxima of an attention tile with the
+running row maxima, BLASST identifies blocks with negligible
+contributions and skips subsequent softmax computation and
+probability-value products, as well as unnecessary value
+loads during decoding.
+This approach avoids a separate importance prediction pass,
+although the query-key product is still required for the
+sparsification decision.
+Recent work extends this mechanism at the kernel level.
+Vector Relieved Sparse Attention~\citep{vfa} combines BLASST-style
+block skipping with running-maximum initialization and freezing
+to reduce online softmax overhead, while
+DynSparse~\citep{dynsparse} incorporates accumulated attention
+mass into the sparsification criterion.
+
+\subsection{Dynamic Visual Attention and KV Cache Selection}
+
+The relevance of visual information can change throughout
+autoregressive generation, motivating selective access to
+visual key-value representations.
+LOOK-M~\citep{lookm} and VL-Cache~\citep{vlcache} exploit
+modality-specific redundancy and attention sparsity to reduce
+the KV cache footprint of multimodal models.
+SparseVILA~\citep{sparsevila} decouples visual sparsification
+into query-agnostic pruning during prefill and query-aware
+visual token retrieval for generation, preserving visual
+information that may become relevant in subsequent
+conversation turns.
+VisionPulse~\citep{visionpulse} observes that visual information
+requirements vary across decoding steps and dynamically
+adjusts the visual token retention budget using estimated
+visual attention mass.
+VAPOR~\citep{vapor} further exploits temporal redundancy by
+selectively reusing visual attention outputs across
+decoding steps.
+
+\section{Motivation}
+\label{sec:motivation}
+
+BLASST determines whether to skip an attention block after
+computing its query-key product. This raises the question of
+whether an existing skip decision can indicate the importance
+of another block before its query-key product is computed.
+We investigate this possibility by exploiting relationships
+between text and vision attention.
+
+During prefill, we use text-to-vision attention sparsity to
+guide the selection of vision-to-vision attention blocks.
+This targets redundant visual updates at block granularity
+without requiring additional model training.
+
+During decoding, we ask whether the current text query's
+attention to earlier text can help identify relevant visual
+blocks. We record text-to-vision block associations from BLASST
+during prefill and combine them with text-to-text sparsification
+decisions during decoding. This allows selective access to
+the visual KV cache without permanently evicting visual tokens
+or running a separate visual importance estimation pass.
+
+\section{Methodology}
+
+\subsection{Blocked Attention Sparsity via Softmax Thresholding}
+
+BLASST~\citep{blasst} applies a tile-level skip test inside online
+softmax. For query row \(i\) and key tile \(j\), let
+\(\widetilde{m}_{ij}\) be the largest valid score in the tile and
+\(m_{ij}\) be the running maximum through that tile. The kernel
+skips a tile when
+\[
+    \widetilde{m}_{ij}-m_{ij}<\log\lambda
+    \qquad \text{for every valid query row }i .
+\]
+The largest unnormalized weight in each skipped row is then below
+\(\lambda\) relative to the running maximum. The test reuses statistics
+already computed by online softmax. It still requires the tile's
+query--key product, but avoids the softmax update and probability--value
+product for skipped tiles. BLASST's decode kernel also avoids loading
+their value blocks.
+
+\subsection{Prefill Stage: Visual Query Pruning}
+\label{sec:prefill-visual-query-pruning}
+
+The prefill gate uses text-to-vision attention in one decoder layer to
+select visual query rows for vision-to-vision attention in the next.
+Let \(s_{hik}^{(\ell)}\) be the scaled query--key score at layer \(\ell\)
+and head \(h\) for text query \(i\) and visual key \(k\). Let \(j(k)\)
+denote the key tile containing \(k\), and let \(m_{hi,j(k)}^{(\ell)}\)
+be the running maximum for query \(i\) through that tile. For each
+causally visible text-to-vision pair, the kernel records a vote when
+\[
+    s_{hik}^{(\ell)}-m_{hi,j(k)}^{(\ell)}
+    \geq \log\lambda_{\mathrm{pre}} .
+\]
+This test uses the individual score and the running maximum already
+available inside the prefill kernel. A visual position receives a keep
+vote if any text query in any head passes the test for that position.
+The kernel combines votes across heads and text queries with a logical OR.
+
+All visual query rows are eligible in the first layer. In subsequent
+layers, a visual row is eligible to attend to visual keys only if its
+position received a vote in the preceding layer. A row that received no vote
+has its vision-to-vision pairs masked and remains eligible to attend
+to text. Text query rows retain their usual BLASST processing, so a
+visual position can receive a new vote even if its own visual query was
+gated in the current layer. This lets visual rows become eligible again
+as text attention changes across layers.
+
+The gate bypasses an entire query--key product when the key tile contains
+only visual positions and every valid row in the query tile is gated.
+The kernel then skips loading that key tile. When a tile contains both
+gated and eligible pairs, the kernel computes the tile's scores and masks
+the gated visual pairs before the ordinary BLASST test and softmax update.
+The gate changes which interactions are computed while retaining the
+underlying token positions and KV entries.
+
+Prefill also records a separate association for each layer, head, and text
+position. Let \(H_{\ell h}(i)\) be the set of visual key tiles in which
+text query \(i\) cast at least one vote. A per-position visibility flag
+records whether \(i\) had any valid visual key to attend to. The flag
+distinguishes an observed empty association from a text position with no
+visual context. Decoding uses these two pieces of state.
+
+\subsection{Decode Stage: Visual Key Pruning}
+\label{sec:decode-visual-key-pruning}
+
+The decode gate uses the current query's attention to earlier text to
+choose which visual key blocks to score. At each layer and head, the
+kernel first computes scores against visible text keys, including prompt
+text and generated tokens in the KV cache. For each key tile \(j\), it
+computes the maximum over the text scores in that tile,
+\(\widetilde{m}^{\mathrm{text}}_j\), and the running maximum over text
+scores through the tile, \(m^{\mathrm{text}}_j\). The text tile passes
+the BLASST-style test if it contains a valid text key and
+\[
+    \widetilde{m}^{\mathrm{text}}_j-m^{\mathrm{text}}_j
+    \geq \log\lambda_{\mathrm{dec}} .
+\]
+The kernel uses all visible earlier text positions in the retained
+tiles to look up history. Let \(R_{\ell h}(t)\) be those positions whose
+visibility flags indicate that they had access to visual keys. For
+decode query \(t\), the candidate visual tiles are
+\[
+    \mathcal{J}_{\ell h}(t)
+    = \bigcup_{i\in R_{\ell h}(t)} H_{\ell h}(i).
+\]
+The current position is excluded from the lookup because its association
+has yet to be recorded.
+
+When history is available, the kernel loads and scores visible visual keys
+only in \(\mathcal{J}_{\ell h}(t)\). It normalizes the retained text scores
+and selected visual scores together using online softmax. An empty union
+with available history selects no visual tiles. When no retained text
+position has visual history, the head instead scores all visible visual
+keys and applies the BLASST cutoff to their tiles using a joint running
+maximum over text and visual scores. Text tiles continue to follow the
+text-only selection rule.
+
+After each step, the kernel records the visual tiles that supplied scores
+to the current query and updates its visibility flag. These associations
+let later decode queries use both prompt text and generated text as
+history. Visual KV entries remain available throughout decoding, so a
+visual tile omitted at one step can be selected at a later step.
+
+\section{Experiments}
+
+\subsection{Experiment Setup}
+
+The latency runs use one NVIDIA GH200 GPU (120\,GB) with batch size
+one. The documented cluster environment uses Python 3.12 and
+PyTorch 2.11.0+cu130. The benchmark artifacts record Transformers
+4.57.6, \texttt{lmms-eval} 0.7.4, and Triton 3.8.0. The fused
+BLASST timing baseline uses NVIDIA ModelOpt 0.47.0~\citep{modelopt}.
+All arms reuse the same checkpoint. We replace attention only in
+the language decoder and leave the vision encoder on PyTorch
+scaled dot-product attention.
+
+\subsection{Workloads}
+
+We evaluate Qwen2.5-VL-7B-Instruct~\citep{qwen25vl} in a zero-shot
+setting on image-question tasks. The accuracy panel includes
+MME, MMMU, MMBench, GQA, POPE, ScienceQA, AI2D, VizWiz, and
+OCRBench. We sample 25 examples per task without replacement
+using seed 7. For MME we sample 25 complete question pairs
+(50 prompts), preserving the benchmark's paired scoring.
+The latency panel uses the same sampled prompts for MME, MMMU,
+MMBench, GQA, POPE, AI2D, and OCRBench. Accuracy runs use each
+task's generation settings. Timing runs use greedy generation
+with exactly 16 new tokens per prompt.
+
+\subsection{Evaluation Metrics \& Baselines}
+
+We report each task's native answer score from \texttt{lmms-eval},
+including the sum of the perception and cognition scores for MME.
+The accuracy panel compares original BLASST, our guided method,
+and a matched-budget random control. It also includes a PyTorch
+implementation of the guided policy for comparison with the Triton
+implementation. All arms evaluate the same tokenized prompts.
+
+For latency, we compare fused ModelOpt BLASST against guided
+Triton using paired prompts, one warm-up per arm per prompt, and
+alternating arm order. We measure GPU-synchronized wall time from
+the start of generation. Time to first token (TTFT) ends at the
+start of the second model forward pass. Time per output token
+(TPOT) divides the remaining generation time by the 15 tokens
+after the first. We report the median and 95th percentile for
+TTFT, TPOT, and total generation time. Any text-only prompt uses
+the same baseline backend in both timing arms.
+
+\subsection{Implementation Details}
+
+\paragraph{Original BLASST.}
+We run the PyTorch BLASST reference for the accuracy baseline.
+For timing, we pass Qwen's query, key, and value tensors directly
+to ModelOpt's fused Triton attention entry point through an adapter
+that supplies the sequence lengths and softmax scale. The adapter
+uses full causal prefill and single-token decode over the existing
+KV cache. Both baselines use skip thresholds of \(0.9\) for prefill
+and \(0.3\) for decode.
+
+\paragraph{Guided Triton.}
+Our kernels follow ModelOpt's tiled online-softmax design. Prefill
+keeps the query tile on chip, streams through key--value tiles,
+and accumulates the normalization and weighted values in FP32.
+We use 128-token tiles and identify visual positions from the
+model's image and video token IDs. Text-to-vision scores that pass
+the threshold cast votes for visual keys. Votes from one layer
+select which visual query rows can attend to visual keys in the
+next layer. All rows are eligible in the first layer. The kernel
+bypasses the key load and query--key product for an all-visual key
+tile when every valid query row in the tile is gated for visual
+attention. For mixed query tiles, it masks gated visual pairs
+after computing the tile's query--key product. We count complete
+query--key tiles bypassed separately from masked visual pairs.
+
+For decode, a first kernel computes text-key scores. A second
+kernel applies a BLASST-style test to text tiles and unions the
+packed visual tile masks associated with retained text positions.
+It then loads and scores visual keys only in the selected tiles.
+Heads with no available text-to-vision history fall back to
+scoring visible visual keys and applying the BLASST cutoff.
+Each decode step records its visual tile associations for later
+steps. The visual KV entries remain in the cache.
+
+\paragraph{Matched-budget random control.}
+The random arm uses the same guided Triton kernels with masks
+supplied by replay. For each prompt and layer, it samples the same
+number of visual query rows to gate as the guided arm. For each
+layer, head, and shared decode step, it samples the same number
+of visible visual keys without replacement and replays the
+guided fallback flag. If random generation runs longer, it
+reuses the last guided decode budget when available. Matching
+row and key counts leaves tile occupancy free to vary, so the
+random arm can bypass a different number of complete tiles.
+
+\subsection{Algorithmic Effectiveness}
+\label{sec:effectiveness}
+
+We evaluate the visual gate on two axes: how much attention work it
+removes \emph{before} the query--key product, and how much answer quality
+it retains. All numbers in this subsection use the nine-task panel at the
+default operating point
+\((\lambda_{\mathrm{pre}},\lambda_{\mathrm{dec}})=(0.9,0.3)\).
+
+\paragraph{Work removed before scoring.}
+Table~\ref{tab:guided-sparsity} reports four sparsity levels, from the
+logical mask down to the work the kernel actually skips. Pooled over
+tasks, the prefill gate suppresses vision-to-vision updates for
+\(93.43\%\) of eligible visual query rows (every layer except the first),
+which masks \(91.60\%\) of causal vision-to-vision pairs. Only part of
+this logical sparsity removes complete tiles. Tiles that mix text and
+visual positions, and query tiles with at least one eligible visual row,
+still need a query--key product. The kernel therefore bypasses
+\(8.27\%\) of \emph{all} causal prefill tiles, with text tiles in the
+denominator. The rate varies widely across tasks. It is highest on MME and VizWiz
+(\(11.4\%\) and \(11.3\%\)) and lowest on MMBench (\(0.19\%\)). During decoding, the
+gate leaves \(40.51\%\) of visible visual keys unscored and never loads
+\(40.75\%\) of visual key tiles. Original BLASST bypasses none of this
+work, because it computes every tile's scores before it decides to skip.
+
+\paragraph{Guided selections are block-coherent.}
+The matched-random control gates the same number of visual rows and
+leaves roughly the same number of visual keys unscored, but places them
+uniformly. At these matched budgets, guided selection bypasses more
+complete tiles on all nine tasks: \(8.27\%\) versus \(5.94\%\) of prefill
+tiles, and \(40.75\%\) versus \(24.96\%\) of decode visual tiles
+(Table~\ref{tab:guided-sparsity}, bold). The gap is widest for decode
+tiles, for example \(41.30\%\) versus \(18.00\%\) on OCRBench. Guided
+selections concentrate in fewer tiles, so more \(128\)-token tiles are
+left with nothing to compute. Random choices spread across tiles and
+rarely leave one empty. The distinction matters on hardware, because memory traffic and tensor-core
+work are saved per tile, not per key.
+
+% Data: ../gh200_results/image-benchmarks.json
+\begin{table}[t]
+    \centering
+    \small
+    \setlength{\tabcolsep}{4.5pt}
+    \begin{tabular}{l rr rr rr rr}
+        \toprule
+        & \multicolumn{4}{c}{Prefill} & \multicolumn{4}{c}{Decode} \\
+        \cmidrule(lr){2-5} \cmidrule(lr){6-9}
+        & \multicolumn{1}{c}{Rows} & \multicolumn{1}{c}{V--V pairs}
+        & \multicolumn{2}{c}{\(QK^\top\) tiles bypassed}
+        & \multicolumn{2}{c}{Keys unscored}
+        & \multicolumn{2}{c}{Tiles not loaded} \\
+        \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(lr){8-9}
+        Task & \multicolumn{1}{c}{gated} & \multicolumn{1}{c}{masked}
+        & Ours & Rand. & Ours & Rand. & Ours & Rand. \\
+        \midrule
+        MME       & 95.17 & 92.73 & \textbf{11.42} & 8.35 & 48.65 & 49.57 & \textbf{48.82} & 35.55 \\
+        MMMU      & 91.29 & 89.45 & \textbf{6.76} & 5.17 & 37.72 & 39.72 & \textbf{36.47} & 26.34 \\
+        MMBench   & 88.30 & 86.02 & \textbf{0.19} & 0.11 & 46.52 & 46.52 & \textbf{49.25} & 42.14 \\
+        GQA       & 93.06 & 90.46 & \textbf{2.10} & 0.68 & 44.34 & 44.34 & \textbf{45.14} & 37.89 \\
+        POPE      & 93.06 & 90.60 & \textbf{2.67} & 1.17 & 42.05 & 42.05 & \textbf{42.77} & 36.04 \\
+        ScienceQA & 88.35 & 88.08 & \textbf{1.57} & 0.69 & 43.87 & 44.32 & \textbf{46.93} & 37.93 \\
+        AI2D      & 90.26 & 88.71 & \textbf{1.87} & 1.19 & 44.32 & 44.31 & \textbf{45.34} & 34.58 \\
+        VizWiz    & 95.32 & 92.25 & \textbf{11.33} & 8.24 & 46.60 & 46.98 & \textbf{46.62} & 31.45 \\
+        OCRBench  & 93.92 & 91.61 & \textbf{5.31} & 3.64 & 39.54 & 38.18 & \textbf{41.30} & 18.00 \\
+        \midrule
+        Pooled    & 93.43 & 91.60 & \textbf{8.27} & 5.94 & 40.51 & 41.25 & \textbf{40.75} & 24.96 \\
+        \bottomrule
+    \end{tabular}
+    \caption{Attention work removed by the visual gate (\%), against a
+    random control matched in gated visual rows and unscored visual keys.
+    Rows gated are identical for both arms by construction, and random
+    masks V--V pairs within \(0.7\) points of ours. Denominators: eligible visual query rows,
+    causal vision-to-vision pairs, \emph{all} causal prefill tiles, and
+    visible visual decode keys and tiles. Pooled rates divide summed skipped
+    counts by summed eligible counts. Bold marks the arm that bypasses more
+    complete tiles.}
+    \label{tab:guided-sparsity}
+\end{table}
+
+\paragraph{Answer quality.}
+Table~\ref{tab:guided-accuracy} reports native task scores. Guided Triton
+matches original BLASST on MMMU and POPE, scores higher on OCRBench, and
+scores lower on the remaining six tasks. The largest drop is on AI2D, from
+\(88.0\) to \(64.0\). Averaged over the eight tasks other than OCRBench,
+guided Triton retains \(88.6\%\) of BLASST's score. The PyTorch reference
+of the same policy retains \(92.3\%\). We exclude OCRBench from the
+average because its baseline score is near zero, which makes ratios
+unstable. With \(25\) examples per task, one answer moves accuracy by
+\(4\) points, so per-task differences of one or two answers are within
+sampling noise.
+
+% Data: ../gh200_results/image-benchmarks.json
+\begin{table}[t]
+    \centering
+    \small
+    \setlength{\tabcolsep}{5pt}
+    \begin{tabular}{ll rrrr}
+        \toprule
+        & & & \multicolumn{2}{c}{Guided (ours)} & \\
+        \cmidrule(lr){4-5}
+        Task & Metric & BLASST & PyTorch & Triton & Random \\
+        \midrule
+        MME       & Perc.+Cog.  & 2300 & 1940 & 1940 & \textbf{1965} \\
+        MMMU      & Acc.        & 48.0 & 56.0 & \textbf{48.0} & 40.0 \\
+        MMBench   & GPT score   & 88.0 & 84.0 & \textbf{84.0} & 80.0 \\
+        GQA       & EM          & 80.0 & 76.0 & \textbf{72.0} & 68.0 \\
+        POPE      & Acc.        & 76.0 & 80.0 & \textbf{76.0} & \textbf{76.0} \\
+        ScienceQA & EM          & 80.0 & 64.0 & 68.0 & \textbf{76.0} \\
+        AI2D      & EM (flex.)  & 88.0 & 68.0 & \textbf{64.0} & 60.0 \\
+        VizWiz    & EM          & 65.2 & 55.2 & 52.8 & \textbf{58.8} \\
+        OCRBench  & Acc.        & 2.3 & 4.0 & 5.7 & \textbf{7.4} \\
+        \midrule
+        \multicolumn{2}{l}{Mean \% of BLASST$^\dagger$} & 100.0 & 92.3 & \textbf{88.6} & 87.3 \\
+        \bottomrule
+    \end{tabular}
+    \caption{Answer quality on the sampled image benchmarks (25 examples per
+    task; 25 question pairs for MME). Scores are percentages except MME,
+    which sums perception and cognition. BLASST is the PyTorch reference at
+    the same thresholds. Random uses the guided Triton kernels with the same
+    visual-row and visual-key budgets. Bold marks the better of guided Triton
+    and random. \(^\dagger\)Excludes OCRBench, whose near-zero baseline makes
+    ratios unstable.}
+    \label{tab:guided-accuracy}
+\end{table}
+
+\subsection{GPU Performance}
+\label{sec:gpu-performance}
+
+Table~\ref{tab:guided-latency} compares guided Triton with ModelOpt's
+fused Triton BLASST kernel on \(200\) paired prompts from seven tasks.
+Appendix~\ref{app:latency} gives the 95th percentiles.
+
+\paragraph{Decoding.}
+Guided Triton reduces median time per output token (TPOT) on every task,
+by \(1.06\times\)--\(1.09\times\), from \(27.68\) to \(25.42\)\,ms pooled.
+The gain holds for individual prompts. TPOT is lower on \(198\) of \(200\)
+paired prompts, and the 95th-percentile TPOT improves on all seven tasks.
+Batch-one decoding is bound by memory bandwidth on KV-cache reads, so
+loading \(41\%\) fewer visual key tiles translates directly into
+per-token savings.
+
+\paragraph{Prefill.}
+Median time to first token (TTFT) improves less and less consistently:
+by \(1.04\times\) pooled, and on six of seven tasks. TTFT is lower on
+\(132\) of \(200\) prompts. POPE regresses slightly, from \(83.00\) to
+\(84.62\)\,ms, and the 95th-percentile TTFT rises on AI2D and OCRBench.
+Two factors limit the prefill gain. The gate bypasses only \(8.27\%\) of
+prefill tiles. The prompts are also short (median \(384\) tokens), so
+fixed per-layer costs, such as the vote reduction, likely make up a
+larger share of TTFT.
+
+\paragraph{End to end.}
+For fixed 16-token outputs, median total generation latency falls by
+\(1.07\times\)--\(1.11\times\) per task (\(1.08\times\) pooled), and the
+total is lower on \(193\) of \(200\) prompts. Because decoding accounts
+for about \(83\%\) of generation time in this setting, the end-to-end
+gain follows the TPOT gain. On a separate NVIDIA A40 pilot with \(20\)
+VizWiz-LF prompts, median generation latency falls from \(1151.9\) to
+\(1098.7\)\,ms (\(4.6\%\)), which indicates that the decode gain is not
+specific to GH200.
+
+% Data: ../gh200_results/image-benchmarks-triton-vs-triton.json
+\begin{table}[t]
+    \centering
+    \small
+    \setlength{\tabcolsep}{3.2pt}
+    \begin{tabular}{l r rrr rrr r r}
+        \toprule
+        & & \multicolumn{3}{c}{TTFT (ms)} & \multicolumn{3}{c}{TPOT (ms)}
+        & \multicolumn{1}{c}{Total} & \\
+        \cmidrule(lr){3-5} \cmidrule(lr){6-8} \cmidrule(lr){9-9}
+        Task & Len & BLASST & Ours & Speedup & BLASST & Ours & Speedup
+        & Speedup & \shortstack{TPOT\\wins} \\
+        \midrule
+        MME       & 473 & 94.24 & 86.92 & 1.08$\times$ & 27.66 & 25.37 & 1.09$\times$ & 1.11$\times$ & 49/50 \\
+        MMMU      & 572 & 99.77 & 94.92 & 1.05$\times$ & 27.69 & 25.53 & 1.08$\times$ & 1.10$\times$ & 25/25 \\
+        MMBench   & 299 & 74.09 & 70.46 & 1.05$\times$ & 27.85 & 25.52 & 1.09$\times$ & 1.08$\times$ & 25/25 \\
+        GQA       & 392 & 84.05 & 79.86 & 1.05$\times$ & 27.59 & 25.47 & 1.08$\times$ & 1.08$\times$ & 25/25 \\
+        POPE      & 384 & 83.00 & 84.62 & 0.98$\times$ & 27.65 & 25.31 & 1.09$\times$ & 1.09$\times$ & 25/25 \\
+        AI2D      & 364 & 82.93 & 77.22 & 1.07$\times$ & 27.53 & 25.48 & 1.08$\times$ & 1.07$\times$ & 25/25 \\
+        OCRBench  & 175 & 73.86 & 65.67 & 1.12$\times$ & 27.14 & 25.63 & 1.06$\times$ & 1.07$\times$ & 24/25 \\
+        \midrule
+        All       & 384 & 82.93 & 79.86 & 1.04$\times$ & 27.68 & 25.42 & 1.09$\times$ & 1.08$\times$ & 198/200 \\
+        \bottomrule
+    \end{tabular}
+    \caption{Median batch-one latency on one NVIDIA GH200 for a fixed
+    16-token output: ModelOpt fused Triton BLASST versus guided Triton
+    (ours). Each task uses 25 prompts (50 for MME). Len is the median prompt length in tokens. Total is end-to-end generation; absolute times and 95th percentiles are in Table~\ref{tab:latency-full}. Speedup is the ratio
+    of medians. TPOT wins counts the paired prompts on which ours has the
+    lower TPOT. The All row pools the prompts of every task.}
+    \label{tab:guided-latency}
+\end{table}
+
+\subsection{Ablation Studies}
+\label{sec:ablation}
+
+\paragraph{Selection signal: guided versus random.}
+Table~\ref{tab:ablation-signal} isolates the contribution of text-guided
+selection. The random arm runs the same kernels with the same visual-row
+and visual-key budgets, so any difference comes from \emph{which} visual
+interactions are kept. On the nine-task panel, guided Triton outscores
+random on four tasks, ties on one, and scores lower on four. Its mean
+retained score is slightly higher (\(88.6\%\) versus \(87.3\%\)), and it
+bypasses more complete tiles in both phases. The VizWiz-LF results
+separate the two arms more clearly. On \(200\) long-form prompts at
+\((0.9,0.9)\), guided selection scores \(17.27\) ROUGE-L, compared with
+\(16.56\) for random and \(18.53\) for BLASST. This recovers \(36\%\) of
+the gap between random selection and BLASST. Across the \(25\) threshold
+settings in Table~\ref{tab:threshold-sweep}, guided selection scores
+higher at \(21\), by \(0.85\) points on average. At \((0.9,0.9)\), the
+\(20\)-prompt sweep gives an advantage of \(+0.76\) points, close to the
+\(+0.71\) measured on \(200\) prompts.
+
+% Data: ../gh200_results/image-benchmarks.json,
+%       ../gh200_results/vizwiz-lf-200-summary.json,
+%       ../gh200_results/vizwiz-lf-threshold-sweep.json
+\begin{table}[t]
+    \centering
+    \small
+    \setlength{\tabcolsep}{4.5pt}
+    \begin{tabular}{l rr rr r}
+        \toprule
+        & \multicolumn{2}{c}{Image panel (9 tasks)}
+        & \multicolumn{2}{c}{Tiles bypassed (\%)}
+        & \multicolumn{1}{c}{VizWiz-LF} \\
+        \cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-6}
+        Selection & \% of BLASST\(^\dagger\) & W/T/L & Prefill & Decode
+        & ROUGE-L (\(n{=}200\)) \\
+        \midrule
+        None (BLASST)    & 100.0 & ---   & 0.00 & 0.00 & 18.53 \\
+        Matched random   & 87.3  & 4/1/4 & 5.94 & 24.96 & 16.56 \\
+        Text-guided (ours) & \textbf{88.6} & 4/1/4 & \textbf{8.27} & \textbf{40.75} & \textbf{17.27} \\
+        \bottomrule
+    \end{tabular}
+    \caption{Ablation of the selection signal at matched sparsity budgets.
+    W/T/L counts the tasks on which an arm beats, ties, or loses to the
+    other gated arm. Tiles bypassed are pooled complete \(QK^\top\) tiles
+    skipped before scoring. Image-panel columns use
+    \((\lambda_{\mathrm{pre}},\lambda_{\mathrm{dec}})=(0.9,0.3)\); VizWiz-LF
+    uses \((0.9,0.9)\). Bold marks the better gated arm.
+    \(^\dagger\)Mean over the eight tasks other than OCRBench.}
+    \label{tab:ablation-signal}
+\end{table}
+
+\paragraph{Implementation: PyTorch reference versus Triton.}
+The PyTorch reference and the Triton kernels implement the same policy.
+They gate \(93.41\%\) versus \(93.43\%\) of visual rows and leave
+\(40.31\%\) versus \(40.51\%\) of decode visual keys unscored. Their
+answers differ on a few prompts per task (Table~\ref{tab:guided-accuracy}).
+Small numerical differences in the online-softmax accumulation can flip
+a threshold decision, and the flip then propagates through later layers.
+Neither implementation dominates the other. PyTorch scores higher on five
+tasks and Triton on two.
+
+\paragraph{Threshold sensitivity.}
+Table~\ref{tab:threshold-sweep} varies \(\lambda_{\mathrm{pre}}\) and
+\(\lambda_{\mathrm{dec}}\) independently over
+\(\{0.1,0.3,0.5,0.7,0.9\}\) on the same \(20\) VizWiz-LF prompts. At every
+setting, the random arm is re-matched to the guided budgets. Guided ROUGE-L
+stays within \(15.48\)--\(18.07\). Its mean over all settings is
+\(17.17\), and the best setting is \((0.3,0.5)\). The guided advantage depends more
+on the decode threshold than on the prefill threshold. Its column means
+range from \(+0.39\) (\(\lambda_{\mathrm{dec}}=0.7\)) to \(+1.32\)
+(\(\lambda_{\mathrm{dec}}=0.1\)), and its row means from \(+0.56\) to
+\(+0.99\). In the four settings where random selection scores
+higher, its margin is at most \(0.29\) points. Each cell uses only \(20\) prompts, so we read the sweep as
+evidence of robustness rather than a tuned optimum.
+
+% Data: ../gh200_results/vizwiz-lf-threshold-sweep.json
+\begin{table}[t]
+    \centering
+    \small
+    \setlength{\tabcolsep}{4pt}
+    \begin{tabular}{c ccccc c}
+        \toprule
+        & \multicolumn{5}{c}{Decode threshold \(\lambda_{\mathrm{dec}}\)} & \\
+        \cmidrule(lr){2-6}
+        \(\lambda_{\mathrm{pre}}\) & \(0.1\) & \(0.3\) & \(0.5\) & \(0.7\) & \(0.9\) & Mean \\
+        \midrule
+        0.1 & 17.13 {\scriptsize(+0.74)} & 17.72 {\scriptsize(+1.19)} & 17.90 {\scriptsize(+0.65)} & 17.35 {\scriptsize($-$0.25)} & 17.85 {\scriptsize(+0.47)} & 17.59 {\scriptsize(+0.56)} \\
+        0.3 & 17.19 {\scriptsize(+1.30)} & 16.82 {\scriptsize(+0.80)} & \textbf{18.07} {\scriptsize(+1.60)} & 17.22 {\scriptsize(+0.43)} & 17.38 {\scriptsize(+0.83)} & 17.34 {\scriptsize(+0.99)} \\
+        0.5 & 16.78 {\scriptsize(+1.43)} & 17.74 {\scriptsize(+1.19)} & 16.84 {\scriptsize(+1.08)} & 16.33 {\scriptsize($-$0.14)} & 16.91 {\scriptsize(+0.49)} & 16.92 {\scriptsize(+0.81)} \\
+        0.7 & 17.68 {\scriptsize(+2.03)} & 16.81 {\scriptsize($-$0.01)} & 16.85 {\scriptsize(+1.17)} & 17.25 {\scriptsize(+0.79)} & 16.94 {\scriptsize(+0.72)} & 17.11 {\scriptsize(+0.94)} \\
+        0.9 & 17.01 {\scriptsize(+1.12)} & 17.64 {\scriptsize(+1.92)} & 15.48 {\scriptsize($-$0.29)} & 17.42 {\scriptsize(+1.12)} & 16.82 {\scriptsize(+0.76)} & 16.87 {\scriptsize(+0.93)} \\
+        \midrule
+        Mean & 17.16 {\scriptsize(+1.32)} & 17.34 {\scriptsize(+1.02)} & 17.03 {\scriptsize(+0.84)} & 17.11 {\scriptsize(+0.39)} & 17.18 {\scriptsize(+0.65)} & 17.17 {\scriptsize(+0.85)} \\
+        \bottomrule
+    \end{tabular}
+    \caption{Threshold sweep on 20 VizWiz-LF prompts. Each cell shows guided
+    ROUGE-L, with the difference from matched random selection in
+    parentheses (positive favors guided). Bold marks the best guided
+    score.}
+    \label{tab:threshold-sweep}
+\end{table}
+
+\section{Conclusions}
+\bibliography{references}
+\bibliographystyle{iclr2027_conference}
+
+\appendix
+\section{Full Latency Results}
+\label{app:latency}
+
+% Data: ../gh200_results/image-benchmarks-triton-vs-triton.json
+\begin{table}[h]
+    \centering
+    \small
+    \setlength{\tabcolsep}{5pt}
+    \begin{tabular}{ll rr rr rr}
+        \toprule
+        & & \multicolumn{2}{c}{TTFT (ms)} & \multicolumn{2}{c}{TPOT (ms)}
+        & \multicolumn{2}{c}{Total generation (ms)} \\
+        \cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8}
+        Task & Arm & p50 & p95 & p50 & p95 & p50 & p95 \\
+        \midrule
+        MME       & BLASST & 94.24 & 199.27 & 27.66 & 29.31 & 525.0 & 615.3 \\
+                  & Ours   & 86.92 & 191.53 & 25.37 & 26.67 & 474.1 & 576.4 \\
+        \addlinespace[2pt]
+        MMMU      & BLASST & 99.77 & 188.02 & 27.69 & 28.05 & 520.5 & 605.6 \\
+                  & Ours   & 94.92 & 185.07 & 25.53 & 26.79 & 475.0 & 565.9 \\
+        \addlinespace[2pt]
+        MMBench   & BLASST & 74.09 & 90.47 & 27.85 & 28.24 & 489.1 & 515.1 \\
+                  & Ours   & 70.46 & 82.06 & 25.52 & 26.58 & 453.2 & 473.9 \\
+        \addlinespace[2pt]
+        GQA       & BLASST & 84.05 & 109.36 & 27.59 & 28.30 & 497.5 & 525.1 \\
+                  & Ours   & 79.86 & 104.68 & 25.47 & 25.97 & 462.2 & 492.2 \\
+        \addlinespace[2pt]
+        POPE      & BLASST & 83.00 & 108.35 & 27.65 & 28.90 & 499.2 & 523.7 \\
+                  & Ours   & 84.62 & 99.75 & 25.31 & 26.21 & 459.2 & 485.6 \\
+        \addlinespace[2pt]
+        AI2D      & BLASST & 82.93 & 127.07 & 27.53 & 28.76 & 490.0 & 544.8 \\
+                  & Ours   & 77.22 & 133.12 & 25.48 & 26.06 & 460.1 & 520.0 \\
+        \addlinespace[2pt]
+        OCRBench  & BLASST & 73.86 & 181.65 & 27.14 & 29.12 & 483.7 & 617.6 \\
+                  & Ours   & 65.67 & 186.01 & 25.63 & 26.50 & 451.0 & 566.7 \\
+        \bottomrule
+    \end{tabular}
+    \caption{Batch-one wall-clock latency on one NVIDIA GH200 for a fixed
+    16-token output. BLASST is ModelOpt's fused Triton kernel. Ours is
+    guided Triton. Percentiles use the nearest-rank method.}
+    \label{tab:latency-full}
+\end{table}
+
+
+\end{document}

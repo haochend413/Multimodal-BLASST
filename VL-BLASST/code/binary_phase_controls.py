@@ -322,6 +322,7 @@ def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_
     has_visual = bool(visual.any())
     num_layers = model.config.text_config.num_hidden_layers
     order = ("guided", "baseline") if guided_first else ("baseline", "guided")
+    row_options = {key: value for key, value in guided_options.items() if key != "tile_vote_fraction"}
     result = {}
     baseline_output = None
     try:
@@ -329,9 +330,10 @@ def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_
         for warmup in (True, False):
             for arm in order:
                 hook = baseline_hook
-                if arm == "guided" and has_visual:
+                if has_visual and (arm == "guided" or baseline == "triton-row"):
+                    options = guided_options if arm == "guided" else row_options
                     hook = TritonGuidedAttention(visual, num_layers, tokens, prefill_lambda, decode_lambda,
-                                                 **guided_options)
+                                                 **options)
                 ba.STATE["qkv_hook"] = hook
                 with torch.inference_mode():
                     generated, elapsed = timed_generation(model, inputs, tokens)
@@ -376,7 +378,8 @@ def guided_latency_protocol(tokens, baseline, **guided_options):
 
 def print_guided_latency(report):
     baseline = report["protocol"]["baseline"]
-    for arm, label in (("baseline", f"Original BLASST ({baseline})"), ("guided", "Triton guided")):
+    baseline_label = "Triton row gate" if baseline == "triton-row" else f"Original BLASST ({baseline})"
+    for arm, label in (("baseline", baseline_label), ("guided", "Triton guided")):
         stats = report["arms"][arm]
         print(f"  {label} · TTFT p50 {stats['first_token_seconds_p50'] * 1000:.2f} ms · "
               f"TPOT p50 {stats['tpot_seconds_p50'] * 1000:.2f} ms/token")

@@ -1,0 +1,30 @@
+{
+  "benchmark": "VizWiz-LF",
+  "prompts": 200,
+  "prefill_lambda": 0.9,
+  "decode_lambda": 0.9,
+  "sample_seed": 7,
+  "source": {
+    "codex_chat": {
+      "title": "Summarize benchmark results",
+      "thread_id": "01a24fe4-0531-72f0-9037-485fc9b18cae"
+    },
+    "original_result_file": "blasst-results/vizwiz-lf-n200-from0-combined-mask-seed7-lambda0.9-decode0.9-shard0-of-1-f4cdb287cccc.json",
+    "recovery": "Aggregate metrics from archived command output, rounded to the precision it reported."
+  },
+  "arms": {
+    "baseline": {
+      "rouge_l": 18.5328
+    },
+    "guided": {
+      "rouge_l": 17.2661,
+      "prefill_vv_qk_bypass_pct": 91.9292,
+      "decode_visual_key_drop_pct": 33.8148
+    },
+    "matched_random": {
+      "rouge_l": 16.5561,
+      "prefill_vv_qk_bypass_pct": 91.617,
+      "decode_visual_key_drop_pct": 33.9303
+    }
+  }
+}
