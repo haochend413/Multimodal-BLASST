@@ -114,7 +114,8 @@ def test_combined_triton_preserves_visual_votes_and_decode_links(monkeypatch, ma
 
 
 @pytest.mark.parametrize("kv_splits", [1, 4])
-def test_whole_tile_gate_matches_query_replay_and_decode_history(monkeypatch, kv_splits):
+@pytest.mark.parametrize("fraction", [0., .75])
+def test_whole_tile_gate_matches_query_replay_and_decode_history(monkeypatch, fraction, kv_splits):
     triton = pytest.importorskip("triton")
     interpreter = triton.knobs.runtime.interpret
     if not interpreter and not torch.cuda.is_available():
@@ -129,7 +130,10 @@ def test_whole_tile_gate_matches_query_replay_and_decode_history(monkeypatch, kv
     dtype = torch.float16
     visual = torch.zeros(n, dtype=torch.bool)
     visual[8:72] = True
-    drops = {0: [], 1: list(range(8, 72)), 2: [*range(8, 32), *range(64, 72)]}
+    # One of two heads keeps the middle tile at layer 0. Only the stricter fraction overrules it.
+    unvoted = [*range(8, 32), *range(64, 72)]
+    drops = {0: [], 1: list(range(8, 72)) if fraction else unvoted, 2: unvoted}
+    pure_tiles_skipped = 1 if fraction else 0
     ref_gate = TVGuidedVV(visual, tile, None, token_gate="whole", replay=drops)
     ref_budgets = DecodeBudgets()
     ref_links = DecodeVisualLinks(visual, tile, extend_history=True, budgets=ref_budgets)
@@ -138,7 +142,7 @@ def test_whole_tile_gate_matches_query_replay_and_decode_history(monkeypatch, kv
                            decode_lam=.9, decode_enabled=True).items():
         monkeypatch.setitem(ba.STATE, name, item)
     fused = kernels.TritonGuidedAttention(
-        visual, layers, tokens, .9, .9, audit=True, kv_splits=kv_splits, tile_vote_fraction=.75,
+        visual, layers, tokens, .9, .9, audit=True, kv_splits=kv_splits, tile_vote_fraction=fraction,
     )
 
     keys = [torch.zeros((1, heads, n + tokens - 1, dim), device=device, dtype=dtype) for _ in range(layers)]
@@ -178,8 +182,8 @@ def test_whole_tile_gate_matches_query_replay_and_decode_history(monkeypatch, kv
     trace = fused.audit_result()
     assert trace["prefill_gate"] == drops
     assert trace["tv_guided_vv"]["triton_prefill_visual_query_tiles"] == 3
-    assert trace["tv_guided_vv"]["triton_prefill_visual_query_tiles_skipped"] == 1
-    assert trace["tv_guided_vv"]["triton_prefill_qk_tiles_bypassed"] == 2 * heads
+    assert trace["tv_guided_vv"]["triton_prefill_visual_query_tiles_skipped"] == pure_tiles_skipped
+    assert trace["tv_guided_vv"]["triton_prefill_qk_tiles_bypassed"] == 2 * heads * pure_tiles_skipped
     assert trace["tv_guided_vv"]["triton_prefill_half_height_qk_tiles"] == 2 * heads
     assert trace["tv_guided_vv"]["vt_pairs_bypassed"] > 0
     assert trace["decode_budgets"].steps == ref_budgets.steps
@@ -187,7 +191,8 @@ def test_whole_tile_gate_matches_query_replay_and_decode_history(monkeypatch, kv
 
 @pytest.mark.parametrize("mask_kind", ["none", "bool"])
 @pytest.mark.parametrize("autotune", [False, True])
-def test_tile_votes_match_per_pair_counting(monkeypatch, mask_kind, autotune):
+@pytest.mark.parametrize("fraction", [0., .8])
+def test_tile_votes_match_per_pair_counting(monkeypatch, fraction, mask_kind, autotune):
     """Votes taken from decode history equal counting every text-to-visual tile pair."""
     triton = pytest.importorskip("triton")
     interpreter = triton.knobs.runtime.interpret
@@ -197,7 +202,7 @@ def test_tile_votes_match_per_pair_counting(monkeypatch, mask_kind, autotune):
         pytest.skip("autotuning requires CUDA")
     import triton_guided as kernels
 
-    tile, n, layers, heads, dim, fraction, lam = 32, 300, 3, 4, 64, .8, .9
+    tile, n, layers, heads, dim, lam = 32, 300, 3, 4, 64, .9
     monkeypatch.setattr(kernels, "TILE", tile)
     device = "cpu" if interpreter else "cuda"
     dtype = torch.float16
@@ -208,6 +213,7 @@ def test_tile_votes_match_per_pair_counting(monkeypatch, mask_kind, autotune):
     generator = torch.Generator().manual_seed(3)
     q, k, v = (torch.randn((1, n, heads, dim), generator=generator).to(device, dtype).transpose(1, 2)
                for _ in range(3))
+    k[:, :, 96:128] = 0  # No text query keeps this visual tile in any head.
     allowed = torch.ones(n, n, dtype=torch.bool).tril()
     mask = None
     if mask_kind == "bool":
@@ -226,7 +232,7 @@ def test_tile_votes_match_per_pair_counting(monkeypatch, mask_kind, autotune):
         dropped = torch.zeros(n, dtype=torch.bool)
         if previous is not None:
             votes, eligible = previous
-            dropped = visual & ((eligible > 0) & (votes < fraction * eligible))[key_tile]
+            dropped = visual & ((eligible > 0) & ((votes == 0) | (votes < fraction * eligible)))[key_tile]
         scores = raw.masked_fill(~(allowed & ~dropped[:, None]), -math.inf)
         votes, eligible = torch.zeros(tiles, dtype=torch.int32), torch.zeros(tiles, dtype=torch.int32)
         maximum = torch.full((heads, n), -math.inf)
@@ -255,4 +261,6 @@ def test_tile_votes_match_per_pair_counting(monkeypatch, mask_kind, autotune):
         torch.testing.assert_close(out[0].transpose(0, 1).float().cpu(), expected, atol=.02, rtol=.02)
         previous = votes, eligible
     assert 0 < votes.sum() < eligible.sum()
-    assert dropped.any()
+    assert dropped[96:128].all()
+    if not fraction:
+        assert dropped.sum() == tile

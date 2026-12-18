@@ -9,6 +9,7 @@ from triton_guided_fused import FusedTritonGuidedAttention
 
 
 @pytest.mark.parametrize("tile_vote_fraction,mask_kind,exp2,dim", [
+    (0.0, "none", False, 128),
     (0.25, "none", False, 128),
     (0.25, "bool", True, 64),
     (0.25, "additive", False, 64),

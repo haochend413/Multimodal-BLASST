@@ -212,7 +212,9 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Eligible, Votes, Links, Seen
                     eligible = tl.load(Eligible + q_tile)
                 else:
                     eligible = tl.load(Previous + PROMPT_TILES + q_tile)
-                drop_tile = (eligible > 0) & (votes.to(tl.float32) < MIN_VOTE * eligible.to(tl.float32))
+                # Drop a tile that no text tile kept in any head. MIN_VOTE > 0 also drops weakly supported tiles.
+                few_votes = (votes == 0) | (votes.to(tl.float32) < MIN_VOTE * eligible.to(tl.float32))
+                drop_tile = (eligible > 0) & few_votes
             dropped = q_visual & (drop_tile != 0)
             active = has_text | ~drop_tile
             if B >= 32:
@@ -497,7 +499,11 @@ def _eligible_tile_votes(visual, heads):
 
 
 class TritonGuidedAttention:
-    """One prompt's packed history and previous-layer visual votes."""
+    """One prompt's packed history and previous-layer visual votes.
+
+    tile_vote_fraction: None gates single visual rows. 0 gates whole visual query tiles that
+    got no text vote in any head. A larger value also gates tiles below that vote fraction.
+    """
 
     def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
                  *, audit=False, prefill_replay=None, decode_replay=None,
@@ -618,7 +624,8 @@ class TritonGuidedAttention:
             for layer, row in enumerate(voted, start=1):
                 if self.tile_gate:
                     counts, eligible = row.chunk(2)
-                    dropped = (eligible > 0) & (counts.float() < self.tile_vote_fraction * eligible.float())
+                    few_votes = (counts == 0) | (counts.float() < self.tile_vote_fraction * eligible.float())
+                    dropped = (eligible > 0) & few_votes
                     dropped = dropped.repeat_interleave(TILE)[:self.prompt]
                 else:
                     dropped = ~row.bool()

@@ -528,8 +528,14 @@ def main():
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="use Triton for both combined guided and matched random arms")
     add_guided_kernel_arguments(parser)
-    parser.add_argument("--prefill-tile-vote-fraction", type=float, default=argparse.SUPPRESS,
-                        help="gate all visual queries in tiles below this previous-layer vote fraction (0 to 1)")
+    tile_gate_options = parser.add_mutually_exclusive_group()
+    tile_gate_options.add_argument("--prefill-tile-gate", dest="prefill_tile_vote_fraction", action="store_const",
+                                   const=0., default=argparse.SUPPRESS,
+                                   help="skip a tile's visual queries when BLASST dropped that tile for every text "
+                                        "query tile and head in the previous layer")
+    tile_gate_options.add_argument("--prefill-tile-vote-fraction", type=float, default=argparse.SUPPRESS,
+                                   help="ablation: also skip tiles below this previous-layer vote fraction "
+                                        "(0 to 1, where 0 equals --prefill-tile-gate)")
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
     parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
     parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch", "triton-row"), default="modelopt",
@@ -552,9 +558,9 @@ def main():
         parser.error("guided kernel tuning options require --guided-backend triton")
     tile_gate = hasattr(args, "prefill_tile_vote_fraction")
     if tile_gate and (not use_triton or not 0 <= args.prefill_tile_vote_fraction <= 1):
-        parser.error("--prefill-tile-vote-fraction requires Triton combined mode and a fraction from 0 to 1")
+        parser.error("the prefill tile gate requires Triton combined mode and a vote fraction from 0 to 1")
     if args.latency_baseline == "triton-row" and (not tile_gate or args.latency_tokens is None):
-        parser.error("--latency-baseline triton-row requires --prefill-tile-vote-fraction and --latency-tokens")
+        parser.error("--latency-baseline triton-row requires --prefill-tile-gate and --latency-tokens")
     if args.latency_tokens is not None and (not use_triton or args.latency_tokens < 2):
         parser.error("--latency-tokens requires --guided-backend triton and at least two tokens")
     if args.latency_tokens is None and (args.latency_only or args.latency_baseline == "modelopt-triton"):

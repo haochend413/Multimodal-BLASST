@@ -32,7 +32,7 @@ Layer 0 is ungated. In layer ℓ + 1, a visual query that received no vote in la
 
 Partition the prompt into physical 128-token query and key tiles. For a visual key tile, an observation is one attention head and text-containing query tile with at least one visible text-to-vision pair. The observation votes when at least one such pair passes the prefill BLASST cutoff.
 
-The tile vote fraction is the number of voting observations divided by the number of eligible observations. Layer 0 executes all queries. Starting at layer 1, a tile's visual queries are inactive when its previous-layer vote fraction falls below the user-supplied threshold, `prefill_tile_vote_fraction`. Tiles with no eligible observations stay active.
+The tile vote fraction is the number of voting observations divided by the number of eligible observations. Layer 0 executes all queries. Starting at layer 1, a tile's visual queries are inactive when the tile received zero votes in the previous layer, so the cutoff rejected it for every text query tile in every head (`--prefill-tile-gate`). As an ablation, `--prefill-tile-vote-fraction` also deactivates tiles whose vote fraction falls below a supplied threshold. Tiles with no eligible observations stay active.
 
 - An inactive pure-visual query tile bypasses the entire attention loop before Q, K and V loads. Both V→V and V→T attention contribute zero to the output.
 - When visual queries are dropped from a mixed tile, it computes attention for its remaining text queries. If these fit into 64 rows, the kernel uses a half-height QK/PV block. Otherwise the text queries occupy a padded 128-row block.
@@ -65,7 +65,7 @@ The ModelOpt BLASST arm is the primary sparse baseline. The dense arm is the no-
 
 Use one NVIDIA GH200, batch size 1, the same model checkpoint and precision, the same processed inputs, and zero-shot greedy generation. Record the GPU, CUDA driver/runtime, Python, PyTorch, Transformers, Triton, ModelOpt and lmms-eval versions, as well as prompt lengths, visual-token counts and sample IDs.
 
-Start all guided runs at layer 1. Use 128×128 prefill geometry and 128-token decode key tiles. Start the principal study with prefill λ = 0.9, decode λ = 0.3 and tile vote fraction = 0.25. Use the prior setting (0.9, 0.1) as a second operating point.
+Start all guided runs at layer 1. Use 128×128 prefill geometry and 128-token decode key tiles. Start the principal study with prefill λ = 0.9, decode λ = 0.3 and the zero-vote tile gate. Use the prior setting (0.9, 0.1) as a second operating point.
 
 ### 2.1 Sparsity
 
@@ -106,7 +106,7 @@ Start with 25 prompts per task (25 complete MME pairs). Scale the final accuracy
 ### 2.4 Ablations
 
 - Sweep prefill and decode λ over `{0.1, 0.3, 0.5, 0.7, 0.9}` on the same seeded pilot prompts. This yields 25 combinations. Evaluate each combined setting against ModelOpt BLASST at the same two λ values.
-- Sweep the tile vote fraction over `{0, 0.1, 0.25, 0.5, 0.75, 1}` with fixed phase lambdas. A fraction of zero disables the tile-query gate while preserving guided decode. It is therefore a decode-only policy control, and ordinary BLASST still applies.
+- Sweep the tile vote fraction over `{0, 0.1, 0.25, 0.5, 0.75, 1}` with fixed phase lambdas. A fraction of zero is the main method, which drops only tiles with no votes. Larger fractions also drop tiles that some heads kept.
 - Isolate prefill guidance and decode guidance using unguided, prefill-only, decode-only and combined variants. The prefill-only variant uses ordinary BLASST in decode. Phase-only integration for the new tile kernel is pending.
 - Compare the row gate with the whole-query tile gate and matched-budget random selection. Match visual query tile geometry and the number of visual decode keys per prompt, layer and head. Report differences in actual QK work because causal tile workloads can vary even with matched visual tile counts.
 
@@ -177,7 +177,7 @@ The following current command runs the supported four-arm accuracy comparison an
 mkdir -p results
 python code/run_image_benchmarks.py POPE \
   --comparison combined --guided-backend triton \
-  --prefill-tile-vote-fraction 0.25 \
+  --prefill-tile-gate \
   --prefill-lambda 0.9 --decode-lambda 0.3 \
   --limit 25 --sample-seed 7 --seed 7 \
   --latency-tokens 16 --latency-baseline modelopt-triton \
@@ -191,7 +191,7 @@ Extend the same pilot to all nine image tasks.
 ```bash
 python code/run_image_benchmarks.py \
   --comparison combined --guided-backend triton \
-  --prefill-tile-vote-fraction 0.25 \
+  --prefill-tile-gate \
   --prefill-lambda 0.9 --decode-lambda 0.3 \
   --limit 25 --sample-seed 7 --seed 7 --mme-pairs 25 \
   --latency-tokens 16 --latency-baseline modelopt-triton \
@@ -208,7 +208,7 @@ for pre in 0.1 0.3 0.5 0.7 0.9; do
   for dec in 0.1 0.3 0.5 0.7 0.9; do
     python code/run_image_benchmarks.py POPE \
       --comparison combined --guided-backend triton \
-      --prefill-tile-vote-fraction 0.25 \
+      --prefill-tile-gate \
       --prefill-lambda "$pre" --decode-lambda "$dec" \
       --limit 25 --sample-seed 7 --seed 7 \
       --latency-tokens 16 --latency-baseline modelopt-triton \

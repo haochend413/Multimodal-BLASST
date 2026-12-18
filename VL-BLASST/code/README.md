@@ -314,15 +314,19 @@ To compare whole visual query tile gating with the existing Triton row gate:
 
 ```bash
 python code/run_image_benchmarks.py POPE --comparison combined --guided-backend triton \
-  --prefill-tile-vote-fraction 0.25 --limit 20 \
+  --prefill-tile-gate --limit 20 \
   --latency-tokens 16 --latency-baseline triton-row
 ```
 
 Layer 0 runs all queries. In later layers, a tile drops its visual queries
-when the previous layer's T→V vote fraction falls below the supplied threshold.
-Each eligible head and text query tile contributes one observation. An
+when the previous layer gave that tile no T→V votes, meaning that BLASST's
+cutoff rejected it for every text query tile in every head. Each eligible head and text query tile contributes one observation. An
 observation votes to keep a visual tile when any of its visible T→V pairs
 passes the prefill λ cutoff. Tiles with no eligible observations stay active.
+As an ablation, `--prefill-tile-vote-fraction F` also drops tiles whose vote
+fraction is below `F`, which overrules heads that kept them. `0` equals
+`--prefill-tile-gate`. Before this rule, `0` dropped nothing, so do not compare
+those older results with new ones.
 A dropped pure-visual tile bypasses all attention work before loading Q or
 entering the KV loop. Mixed tiles run only their remaining text queries,
 using a half-height tensor-core block when those queries fit. The model
@@ -376,7 +380,7 @@ python code/prepare_mmlongbench_study.py --download
 python code/prepare_milebench_study.py --download
 python code/profile_guided_attention.py --variant fused --unprofiled \
   MMLongBench MileBench --comparison combined --guided-backend triton \
-  --prefill-lambda 0.9 --decode-lambda 0.1 --prefill-tile-vote-fraction 0.25 \
+  --prefill-lambda 0.9 --decode-lambda 0.1 --prefill-tile-gate \
   --latency-only --latency-tokens 16 --latency-baseline modelopt-triton --limit 100 \
   --output "$HOME/blasst-results/long-vlm-fused-e2e.json"
 ```
@@ -410,6 +414,21 @@ The terminal table shows each gated arm's native score as a percentage of
 the corresponding baseline score. The JSON in `$HOME/blasst-results`
 also contains raw metrics and the task configuration. A score ratio above
 100% indicates an improvement over the baseline for that benchmark.
+
+##### GPU throughput and memory bandwidth
+
+`profile_guided_attention.py` without `--unprofiled` also prints the two rates in
+BLASST's [artifact](https://github.com/cameronshinn/blasst-ae-mlsys26):
+
+- Prefill throughput is `2 · heads · head_dim · tokens²` per layer (QK and PV,
+  causal) divided by attention kernel time, in TFLOP/s.
+- Decode bandwidth is the size of Q, the full K and V cache and the output
+  divided by attention kernel time, in TB/s.
+
+Both count the dense workload even when tiles are skipped, so they are effective
+rates and can exceed the hardware peak. They are not measured GPU utilization.
+Each is the median over prompts. BLASST's own numbers use random tensors and, for
+decode, large batches, so compare arms here rather than against that paper.
 
 Other comparisons are available:
 

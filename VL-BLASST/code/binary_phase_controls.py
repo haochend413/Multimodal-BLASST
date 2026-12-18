@@ -269,6 +269,16 @@ def modelopt_triton_attention(prefill_lambda, decode_lambda, inputs, tokens, *,
     return forward
 
 
+def causal_prefill_flops(tokens, heads, head_dim):
+    """Dense tensor-core FLOPs of one causal layer, QK plus PV, as BLASST's artifact counts them."""
+    return 2 * heads * head_dim * tokens ** 2
+
+
+def decode_step_bytes(key_length, heads, kv_heads, head_dim, element_bytes):
+    """Dense Q, K, V and output bytes of one decode step in one layer, as BLASST's artifact counts them."""
+    return 2 * (kv_heads * key_length + heads) * head_dim * element_bytes
+
+
 def timed_generation(model, inputs, tokens):
     """Measure batch-one model.generate wall time with fixed output length."""
     input_ids = inputs["input_ids"]

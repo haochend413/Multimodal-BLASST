@@ -64,9 +64,22 @@ def profile_generation(original, model, inputs, tokens):
             kernels[name]["calls"] += 1
             kernels[name]["gpu_ms"] += event.device_time_total / 1000
 
+    # BLASST divides the dense workload by kernel time, so skipped work raises both rates.
+    config = model.config.text_config
+    prompt, heads = inputs["input_ids"].shape[-1], config.num_attention_heads
+    head_dim = config.hidden_size // heads
+    flops = layers * bc.causal_prefill_flops(prompt, heads, head_dim)
+    traffic = layers * sum(
+        bc.decode_step_bytes(prompt + step, heads, config.num_key_value_heads, head_dim, model.dtype.itemsize)
+        for step in range(1, tokens)
+    )
+
+    # Profiler times are in microseconds.
     sample = dict(
         arm=arm,
-        prompt_tokens=inputs["input_ids"].shape[-1],
+        prompt_tokens=prompt,
+        prefill_tflops_per_second=flops / prefill.device_time_total / 1e6,
+        decode_tb_per_second=traffic / decode.device_time_total / 1e6,
         generated_tokens=tokens,
         prefill_gpu_ms=prefill.device_time_total / 1000,
         decode_gpu_ms_per_token=decode.device_time_total / 1000 / (tokens - 1),
@@ -135,6 +148,15 @@ def main():
         baseline, guided = (median(sample[field] for sample in samples[arm]) for arm in ("baseline", "guided"))
         medians[field] = dict(baseline=baseline, guided=guided, speedup=baseline / guided)
         print(f"{label}: baseline={baseline:.3f} ms, {args.variant}={guided:.3f} ms, speedup={baseline / guided:.3f}x")
+
+    for label, field, unit in (
+        ("GPU computational throughput (prefill)", "prefill_tflops_per_second", "TFLOP/s"),
+        ("GPU memory bandwidth (decode)", "decode_tb_per_second", "TB/s"),
+    ):
+        baseline, guided = (median(sample[field] for sample in samples[arm]) for arm in ("baseline", "guided"))
+        medians[field] = dict(baseline=baseline, guided=guided, ratio=guided / baseline)
+        print(f"{label}: baseline={baseline:.3f} {unit}, {args.variant}={guided:.3f} {unit}, "
+              f"ratio={guided / baseline:.3f}x")
 
     # CUDA activity names independently show whether the expected kernels launched.
     for arm, items in samples.items():

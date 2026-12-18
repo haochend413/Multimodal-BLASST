@@ -9,7 +9,9 @@ import pytest
 import torch
 
 import attention_study as study
-from binary_phase_controls import DecodeBudgets, random_prefill_gate
+from binary_phase_controls import (
+    DecodeBudgets, causal_prefill_flops, decode_step_bytes, random_prefill_gate,
+)
 from post_blasst_tiles import PostBLASSTTiles
 from run_image_benchmarks import DecodeRun, PrefillRun, evaluate_arm, sampled_task
 
@@ -800,3 +802,11 @@ def test_random_prefill_tiles_match_whole_group_geometry():
         assert len(sampled) == len(guided)
         assert groups[4] <= sampled
         assert sum(group <= sampled for group in groups[1:3]) == 1
+
+
+def test_dense_attention_work_matches_blasst_artifact():
+    # Hopper prefill, 16K: 14.029 ms at 626.99 TFLOP/s. That benchmark is not causal, so it counts twice the FLOPs.
+    flops = causal_prefill_flops(16384, 64, 128)
+    assert 2 * flops / 14.029e-3 / 1e12 == pytest.approx(626.99, rel=1e-3)
+    # K and V for 10 keys on 2 KV heads, plus Q and the output on 4 heads.
+    assert decode_step_bytes(10, 4, 2, 8, 2) == 2 * 10 * 2 * 8 * 2 + 2 * 4 * 8 * 2
