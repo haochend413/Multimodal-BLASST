@@ -20,7 +20,8 @@ from attention_study import visual_token_mask
 from binary_phase_controls import (
     DECODE_KEY_BUDGET_COUNTS, DecodeBudgets, add_guided_kernel_arguments, guided_kernel_options,
     guided_latency_protocol, guided_latency_summary,
-    modelopt_triton_attention, paired_guided_latency, print_guided_latency, random_prefill_gate,
+    modelopt_triton_attention, paired_guided_latency, paired_kernel_latency, print_guided_latency,
+    random_prefill_gate,
 )
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS, DecodeVisualLinks
 from post_blasst_tiles import PostBLASSTTiles
@@ -394,7 +395,8 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
                 options = guided_kernel_options(args)
                 if latency_only:
                     options["return_generation"] = True
-                case = paired_guided_latency(
+                measure = paired_kernel_latency if getattr(args, "latency_kernels", False) else paired_guided_latency
+                case = measure(
                     hf_model, inputs, visual, latency_protocol["fixed_new_tokens"], args.prefill_lambda,
                     args.decode_lambda, latency_protocol["baseline"], guided_first=bool(len(latency_cases) % 2),
                     **options,
@@ -502,6 +504,8 @@ def main():
                         help="add a Triton random arm that keeps the same share of visual keys in every decode head")
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
     parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
+    parser.add_argument("--latency-kernels", action="store_true",
+                        help="with --latency-only, time only the attention kernels on identical QKV tensors")
     parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
                         help="implementation of original BLASST for the latency comparison")
     parser.add_argument("--tile-size", type=int, choices=(16, 32, 64, 128),
@@ -526,6 +530,8 @@ def main():
         parser.error("--latency-tokens requires --guided-backend triton and at least two tokens")
     if args.latency_tokens is None and (args.latency_only or args.latency_baseline == "modelopt-triton"):
         parser.error("the requested latency mode requires --latency-tokens")
+    if args.latency_kernels and not (args.latency_only and args.latency_baseline == "modelopt-triton"):
+        parser.error("--latency-kernels requires --latency-only and --latency-baseline modelopt-triton")
     if decode_only and not args.benchmarks and args.limit is None:
         args.limit = 1000
     defaults = ANY_VOTE_BENCHMARKS if decode_only else BENCHMARKS
@@ -584,6 +590,8 @@ def main():
                                                         **guided_kernel_options(args))
         except ImportError as error:
             parser.error(f"install nvidia-modelopt for the ModelOpt latency baseline ({error})")
+        if args.latency_kernels:
+            latency_protocol["scope"] = "attention kernels"
 
     class BenchmarkModel(Qwen2_5_VL):
         def clean(self):
@@ -617,6 +625,8 @@ def main():
         settings.pop("latency_baseline")
     if not args.latency_only:
         settings.pop("latency_only")
+    if not args.latency_kernels:
+        settings.pop("latency_kernels")
     if not args.skip_torch_guided:
         settings.pop("skip_torch_guided")
     if not args.uniform_random:

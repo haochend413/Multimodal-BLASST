@@ -594,6 +594,56 @@ def test_paired_latency_warms_both_backends_and_restores_audit_state(monkeypatch
     assert study.ba.STATE["qkv_hook"] is prior and study.ba.STATE["collect_stats"]
 
 
+def test_kernel_latency_replays_the_same_tensors_and_times_each_pass(monkeypatch):
+    import binary_phase_controls as controls
+
+    prior = object()
+    monkeypatch.setitem(study.ba.STATE, "qkv_hook", prior)
+    calls = {"blasst": [], "guided": []}
+    monkeypatch.setattr(controls, "modelopt_triton_attention",
+                        lambda *_: lambda **call: calls["blasst"].append(call["query"]))
+
+    class Guided:
+        def __init__(self, visual, layers, tokens, prefill, decode, **options):
+            assert (layers, tokens, options) == (2, 3, dict(megakernel=True))
+            self.ready = False
+
+        def _initialize(self, query):
+            self.ready = query == (0, 0)
+
+        def __call__(self, **call):
+            assert self.ready
+            self._initialize(None)
+            assert self.ready
+            calls["guided"].append(call["query"])
+
+    def timed(launches):
+        for launch in launches:
+            launch()
+        return len(launches), len(calls["guided"]) != 8
+
+    class Model:
+        config = Namespace(text_config=Namespace(num_hidden_layers=2))
+
+        def generate(self, input_ids, *, min_new_tokens, max_new_tokens, do_sample):
+            for step in range(max_new_tokens):
+                for layer in range(2):
+                    study.ba.STATE["qkv_hook"](layer=layer, query=(step, layer))
+            return "generated"
+
+    monkeypatch.setitem(sys.modules, "triton_guided", Namespace(TritonGuidedAttention=Guided))
+    monkeypatch.setattr(controls, "queued_gpu_seconds", timed)
+    case, output = controls.paired_kernel_latency(
+        Model(), {"input_ids": torch.tensor([[1, 99]])}, torch.tensor([False, True]), 3, .9, .3, "modelopt-triton",
+        guided_first=True, return_generation=True, megakernel=True,
+    )
+    order = [(step, layer) for step in range(3) for layer in range(2)]
+    assert calls == {"blasst": order * 3, "guided": order * 2}
+    assert output == "generated" and study.ba.STATE["qkv_hook"] is prior
+    assert case["results"]["guided"] == dict(first_token_seconds=2, decode_seconds=4, generation_seconds=6,
+                                             generated_tokens=3, unqueued_passes=1)
+
+
 def test_modelopt_triton_adapter_preserves_cache_layout_and_phase_thresholds(monkeypatch):
     from binary_phase_controls import modelopt_triton_attention
 

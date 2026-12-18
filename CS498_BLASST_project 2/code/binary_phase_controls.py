@@ -1,7 +1,7 @@
 """Matched random masks and synchronized generation timing for binary attention."""
 from argparse import SUPPRESS
 from collections import Counter, defaultdict
-from functools import lru_cache
+from functools import lru_cache, partial
 from math import ceil
 from random import Random
 from time import perf_counter
@@ -381,6 +381,74 @@ def paired_guided_latency(model, inputs, visual, tokens, prefill_lambda, decode_
     return (case, baseline_output) if return_generation else case
 
 
+def queued_gpu_seconds(launches):
+    """GPU time of back-to-back launches, and whether all were queued before the first one ran."""
+    # Earlier GPU work holds the queue, so Python launch overhead leaves no gaps between kernels.
+    filler = torch.ones(8192, 8192, device="cuda")
+    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    torch.cuda.synchronize()
+    for _ in range(2):
+        filler @ filler
+    start.record()
+    for launch in launches:
+        launch()
+    queued = not start.query()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / 1000, queued
+
+
+def paired_kernel_latency(model, inputs, visual, tokens, prefill_lambda, decode_lambda, baseline, *, guided_first,
+                          return_generation=False, **guided_options):
+    """Time only the attention kernels, replaying BLASST's query, key and value tensors in both arms."""
+    import blasst_attn as ba
+    from triton_guided import TritonGuidedAttention
+
+    if baseline != "modelopt-triton":
+        raise ValueError("Kernel timing compares guided Triton with ModelOpt's Triton kernel")
+    blasst = modelopt_triton_attention(prefill_lambda, decode_lambda, inputs, tokens)
+    recorded = []
+
+    def record(**call):
+        recorded.append(call)
+        return blasst(**call)
+
+    settings = dict(qkv_hook=record, collect_stats=False, record=False, observer=None)
+    original = {key: ba.STATE[key] for key in settings}
+    num_layers = model.config.text_config.num_hidden_layers
+    has_visual = bool(visual.any())
+    result = {}
+    with torch.inference_mode():
+        try:
+            ba.STATE.update(settings)
+            generated = model.generate(**dict(inputs, min_new_tokens=tokens, max_new_tokens=tokens, do_sample=False))
+        finally:
+            ba.STATE.update(original)
+        if len(recorded) != num_layers * tokens:
+            raise RuntimeError("Kernel timing expected one attention call per layer and forward pass")
+        for warmup in (True, False):
+            for arm in ("guided", "baseline") if guided_first else ("baseline", "guided"):
+                attention = blasst
+                if arm == "guided" and has_visual:
+                    attention = TritonGuidedAttention(visual, num_layers, tokens, prefill_lambda, decode_lambda,
+                                                      **guided_options)
+                    # Allocate the per-prompt buffers now, so the timed region holds only kernels.
+                    attention._initialize(recorded[0]["query"])
+                    attention._initialize = lambda query: None
+                if warmup:
+                    for call in recorded:
+                        attention(**call)
+                    continue
+                passes = [queued_gpu_seconds([partial(attention, **call) for call in recorded[i:i + num_layers]])
+                          for i in range(0, len(recorded), num_layers)]
+                seconds = [elapsed for elapsed, _ in passes]
+                result[arm] = dict(first_token_seconds=seconds[0], decode_seconds=sum(seconds[1:]),
+                                   generation_seconds=sum(seconds), generated_tokens=tokens,
+                                   unqueued_passes=sum(not queued for _, queued in passes))
+    case = dict(prompt_tokens=inputs["input_ids"].shape[-1], visual_prompt=has_visual, results=result)
+    return (case, generated) if return_generation else case
+
+
 def guided_latency_summary(cases, protocol):
     arms = latency_summary(cases, ("baseline", "guided"))
     return dict(protocol=protocol, arms=arms, requests=len(cases),
@@ -412,9 +480,11 @@ def guided_latency_protocol(tokens, baseline, **guided_options):
 
 def print_guided_latency(report):
     baseline = report["protocol"]["baseline"]
+    first, per_token = (("Prefill kernels", "decode kernels") if report["protocol"].get("scope") == "attention kernels"
+                        else ("TTFT", "TPOT"))
     for arm, label in (("baseline", f"Original BLASST ({baseline})"), ("guided", "Triton guided")):
         stats = report["arms"][arm]
-        print(f"  {label} · TTFT p50 {stats['first_token_seconds_p50'] * 1000:.2f} ms · "
-              f"TPOT p50 {stats['tpot_seconds_p50'] * 1000:.2f} ms/token")
+        print(f"  {label} · {first} p50 {stats['first_token_seconds_p50'] * 1000:.2f} ms · "
+              f"{per_token} p50 {stats['tpot_seconds_p50'] * 1000:.2f} ms/token")
     speedup = report["speedup_p50"]
-    print(f"  Triton p50 speedup · TTFT {speedup['ttft']:.3f}× · TPOT {speedup['tpot']:.3f}×")
+    print(f"  Triton p50 speedup · {first} {speedup['ttft']:.3f}× · {per_token} {speedup['tpot']:.3f}×")

@@ -75,16 +75,26 @@ the random baseline's choices. If you run a task list without MME, remove
 
 ### Step 5. Run accuracy and sparsity (seeds 7, 8, 9)
 
-Each run evaluates original BLASST, version 2 and matched random:
+Each run evaluates BLASST (ModelOpt's Triton kernel), version 2 and matched random:
 
 ```bash
 for seed in 7 8 9; do
   python -u code/run_image_benchmarks.py "${TASKS[@]}" "${V2[@]}" --seed "$seed" --skip-torch-guided \
+    --latency-tokens 2 --latency-baseline modelopt-triton \
     --output "$OUT/accuracy-seed$seed.json" 2>&1 | tee "$OUT/accuracy-seed$seed.log"
 done
 ```
 
+`--latency-baseline modelopt-triton` makes ModelOpt's Triton kernel the scored
+BLASST baseline. Without it, the script scores our PyTorch BLASST instead. The
+script accepts it only together with a timing pass, so `--latency-tokens 2` adds a
+short one. Ignore those timings and use step 6 for latency.
+
 We average accuracy over the three runs and take sparsity from seed 7.
+
+`bash version2_exp/triton_accuracy.sh` runs the same three seeds with one command,
+skips finished seeds when you rerun it, and prints the accuracy table. It writes
+`seed7.json`, `seed8.json` and `seed9.json` to `~/blasst-results/version2_triton_accuracy`.
 
 ### Step 6. Run latency (seed 7)
 
@@ -97,6 +107,17 @@ python -u code/run_image_benchmarks.py "${TASKS[@]}" "${V2[@]}" --seed 7 \
   --output "$OUT/latency.json" 2>&1 | tee "$OUT/latency.log"
 ```
 
+To time only the attention kernels, without the rest of the model:
+
+```bash
+bash version2_exp/kernel_speedup.sh smoke    # quick check, OCRBench with 2 prompts
+bash version2_exp/kernel_speedup.sh          # the same 8 tasks and 225 prompts
+```
+
+It records the query, key and value tensors from a BLASST run, then replays them
+through both kernels. It reports prefill and per-token decode GPU time, summed over
+the 28 layers, and writes to `~/blasst-results/version2_kernel_speedup`.
+
 ### Step 7. Run the uniform random baseline
 
 Add `--uniform-random` to the seed 7 accuracy command. Version 2 and matched
@@ -104,6 +125,7 @@ random run again in the same job, because uniform random needs version 2's budge
 
 ```bash
 python -u code/run_image_benchmarks.py "${TASKS[@]}" "${V2[@]}" --seed 7 --skip-torch-guided --uniform-random \
+  --latency-tokens 2 --latency-baseline modelopt-triton \
   --output "$OUT/uniform.json" 2>&1 | tee "$OUT/uniform.log"
 ```
 
@@ -148,9 +170,9 @@ Our recorded runs:
 
 | Files | Content |
 |---|---|
-| `version2_original_setting/accuracy.json` | Accuracy and sparsity, seed 7. Also has GQA and the `guided_torch` arm, which the averages leave out |
-| `version2_seeds/seed8.json`, `seed9.json` | Accuracy and sparsity, seeds 8 and 9 |
+| `version2_triton_accuracy/seed7.json`, `seed8.json`, `seed9.json` | Accuracy and sparsity, with ModelOpt's Triton BLASST as the baseline. `summary.txt` has the averages |
 | `version2_original_setting/latency.json`, `latency-extra.json` | Latency, seed 7. The second file has ScienceQA and VizWiz, timed in a separate session. The first also has GQA, which the pooled numbers leave out |
+| `version2_original_setting/accuracy.json`, `version2_seeds/` | Older accuracy runs with PyTorch BLASST as the baseline. Not used in the report |
 
 Expect small differences: scores changed by a few answers per task when we
 repeated runs, even with the same seed.
@@ -186,7 +208,7 @@ bash version2_exp/run.sh full     # rerun the same command to resume
 
 | Arm in the JSON | Prefill rows gated | Decode visual keys kept |
 |---|---|---|
-| `baseline` (original BLASST) | none | all |
+| `baseline` (BLASST, ModelOpt 0.47.0's Triton kernel) | none | all |
 | `guided_torch` (PyTorch version of ours) | chosen by text votes | chosen by links |
 | `guided` (version 2) | chosen by text votes | chosen by links |
 | `random` (matched random) | random, same number per layer as ours | random, same number per head and step as ours |
@@ -194,8 +216,7 @@ bash version2_exp/run.sh full     # rerun the same command to resume
 
 - Both random arms use the version 2 kernels, including re-ordering.
 - If a random arm's answer runs longer than ours, it reuses our last decode budget.
-- Accuracy runs use our PyTorch BLASST as `baseline`. Latency runs and the
-  30-prompt run use ModelOpt 0.47.0's Triton kernel.
+- `baseline` is the same ModelOpt kernel in the accuracy, latency and 30-prompt runs.
 - `guided_torch` runs only without `--skip-torch-guided`. It is a reference, not a main result.
 - There is no dense arm, so accuracy is relative to BLASST, not to full attention.
 
@@ -210,7 +231,7 @@ bash version2_exp/run.sh full     # rerun the same command to resume
 | Sparsity and latency | `--seed 7` | seed 7 |
 
 GQA is left out of the main runs because we have it for seed 7 only. In that run
-version 2 got 18 of 25, matched random 19 and BLASST 20.
+version 2 got 18 of 25, matched random 19 and BLASST (PyTorch) 20.
 
 Prompts and scoring come from lmms-eval 0.7.4, zero-shot. VizWiz-LF uses our own
 runner and ROUGE-L.
