@@ -100,25 +100,26 @@ def test_combined_triton_preserves_visual_votes_and_decode_links(monkeypatch, ma
 
     # Use different rows at layer one and replay key budgets from the fused arm.
     drops = {0: [], 1: Random(7).sample(trace["visual_positions"], len(trace["prefill_gate"][1]))}
-    replay = DecodeBudgets(Random(7), trace["decode_budgets"], sample_keys=True)
-    ref_random = DecodeBudgets(Random(7), trace["decode_budgets"], sample_keys=True)
-    fused_random = kernels.TritonGuidedAttention(visual, layers, steps, .9, .9, audit=True,
-                                                prefill_replay=drops, decode_replay=replay,
-                                                exp2=exp2, kv_splits=kv_splits, megakernel=megakernel)
-    monkeypatch.setitem(ba.STATE, "tv_guided_vv", TVGuidedVV(visual, 128, None, token_gate="vv", replay=drops))
-    monkeypatch.setitem(ba.STATE, "decode_visual_links",
-                        DecodeVisualLinks(visual, 128, extend_history=True, budgets=ref_random))
-    for step, (q, k, v, mask) in enumerate(inputs):
-        for layer in range(layers):
-            ref, _ = ba.blasst_attention_forward(SimpleNamespace(layer_idx=layer), q, k, v, mask, scaling=1.0)
-            out = fused_random(layer=layer, phase="decode" if step else "prefill", query=q,
-                               key=k, value=v, attention_mask=mask, scaling=1.0)
-            torch.testing.assert_close(out, ref, atol=0.005, rtol=0.02)
-    randomized = fused_random.audit_result()
-    assert randomized["decode_visual_links"]["decode_visual_keys_bypassed"] == (
-        trace["decode_visual_links"]["decode_visual_keys_bypassed"]
-    )
-    assert replay.keys_reassigned == ref_random.keys_reassigned > 0
+    for uniform in (False, True):
+        replay = DecodeBudgets(Random(7), trace["decode_budgets"], sample_keys=True, uniform=uniform)
+        ref_random = DecodeBudgets(Random(7), trace["decode_budgets"], sample_keys=True, uniform=uniform)
+        fused_random = kernels.TritonGuidedAttention(visual, layers, steps, .9, .9, audit=True,
+                                                    prefill_replay=drops, decode_replay=replay,
+                                                    exp2=exp2, kv_splits=kv_splits, megakernel=megakernel)
+        monkeypatch.setitem(ba.STATE, "tv_guided_vv", TVGuidedVV(visual, 128, None, token_gate="vv", replay=drops))
+        monkeypatch.setitem(ba.STATE, "decode_visual_links",
+                            DecodeVisualLinks(visual, 128, extend_history=True, budgets=ref_random))
+        for step, (q, k, v, mask) in enumerate(inputs):
+            for layer in range(layers):
+                ref, _ = ba.blasst_attention_forward(SimpleNamespace(layer_idx=layer), q, k, v, mask, scaling=1.0)
+                out = fused_random(layer=layer, phase="decode" if step else "prefill", query=q,
+                                   key=k, value=v, attention_mask=mask, scaling=1.0)
+                torch.testing.assert_close(out, ref, atol=0.005, rtol=0.02)
+        randomized = fused_random.audit_result()
+        assert randomized["decode_visual_links"]["decode_visual_keys_bypassed"] == (
+            trace["decode_visual_links"]["decode_visual_keys_bypassed"]
+        )
+        assert replay.keys_reassigned == ref_random.keys_reassigned > 0
 
 
 @pytest.mark.parametrize("seed", range(4))

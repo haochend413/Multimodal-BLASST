@@ -198,7 +198,7 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
     for key in ("ln_lam", "decode_override", "decode_lam", "decode_enabled"):
         monkeypatch.setitem(ba.STATE, key, ba.STATE[key])
     args = Namespace(comparison="combined", guided_backend=backend, start_layer=1, drop_percent=None, seed=7, tile_size=2,
-                     prefill_lambda=.9, decode_lambda=.9, limit=1)
+                     prefill_lambda=.9, decode_lambda=.9, limit=1, uniform_random=backend == "triton")
     ids = torch.tensor([[1, 2, 99, 99, 99, 99, 3, 4]])
     q = torch.ones(1, 1, 8, 1)
     k = torch.tensor([2., 2., 6., 6., 0., 0., 2., 2.]).view_as(q)
@@ -260,7 +260,7 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
     replay = {}
     results = {
         arm: evaluate_arm(model, args, arm, "gqa", tmp_path, evaluate, None, replay, prepared_task=prepared)
-        for arm in (("baseline", "guided_torch", "guided", "random") if backend == "triton"
+        for arm in (("baseline", "guided_torch", "guided", "random", "uniform") if backend == "triton"
                     else ("baseline", "guided", "random"))
     }
     guided, random = (results[arm]["counts"] for arm in ("guided", "random"))
@@ -272,6 +272,9 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
     if backend == "triton":
         assert guided["triton_prefill_qk_tiles_bypassed"] == random["triton_prefill_qk_tiles_bypassed"] == 1
         assert "triton_prefill_qk_tiles_bypassed" not in results["guided_torch"]["counts"]
+        uniform = results["uniform"]["counts"]
+        assert all(uniform[key] == random[key] for key in ("dropped_rows", "dropped_rows_reassigned",
+                                                           "decode_visual_keys_bypassed"))
 
 
 @pytest.mark.parametrize("latency_only,selected_baseline", [
@@ -438,6 +441,33 @@ def test_random_decode_key_sampling_can_change_choices_across_distinct_tile_widt
     assert random.tail_head_steps == 4
     assert random.keys_reassigned == int((keys & ~guided_keys).sum())
     assert random.shared_key_counts["shared_kept_visual_keys"] == 7
+
+
+def test_uniform_decode_spreads_the_layer_budget_evenly_over_heads():
+    allowed = torch.ones((5, 10), dtype=torch.bool)
+    allowed[3, 5:] = False
+    allowed[4] = False
+    columns = torch.arange(10) // 5
+    selected = torch.tensor([[True, True], [False, False], [True, False], [False, False], [False, False]])
+    fallback = torch.tensor([False, False, False, True, False])
+    source = DecodeBudgets()
+    source.select(0, allowed, columns, selected, fallback)
+    # Guided keeps 10, 0, 5, 5, and 0 of the 35 visible keys.
+    for seed in range(8):
+        uniform = DecodeBudgets(Random(seed), source, sample_keys=True, uniform=True)
+        keys, used_fallback = uniform.select_keys(0, allowed, columns, selected, fallback)
+        counts = keys.sum(-1).tolist()
+        assert sum(counts) == 20 and (keys <= allowed).all()
+        assert all(count in (5, 6) for count in counts[:3]) and counts[3] in (2, 3) and counts[4] == 0
+        assert not used_fallback.any()
+        assert uniform.shared_key_counts["shared_kept_visual_keys"] == 20
+
+    for chosen, expected in ((True, 35), (False, 0)):
+        source = DecodeBudgets()
+        source.select(0, allowed, columns, torch.full_like(selected, chosen), torch.zeros_like(fallback))
+        keys, _ = DecodeBudgets(Random(1), source, sample_keys=True, uniform=True).select_keys(
+            0, allowed, columns, selected, fallback)
+        assert keys.sum() == expected
 
 
 def test_random_decode_preserves_tiles_pairs_and_fallback_and_reports_extra_steps():

@@ -216,6 +216,8 @@ def accumulate_decode_replay(counts, budgets):
 
 class TritonRun(PrefillRun):
     def __init__(self, args, arm, reference_masks, decode_tokens):
+        self.uniform = arm == "uniform"
+        arm = "random" if self.uniform else arm
         super().__init__(args, arm, reference_masks)
         self.decode_tokens = decode_tokens
         self.counts.update(dict.fromkeys(DECODE_LINK_COUNTS, 0))
@@ -227,9 +229,11 @@ class TritonRun(PrefillRun):
 
         prefill_replay, decode_replay = None, None
         if self.arm == "random":
-            guided_key, packed = self.reference_masks.pop(prompt_number, (None, None))
+            guided_key, packed = self.reference_masks.get(prompt_number, (None, None))
             if guided_key != self.prompt_key:
                 raise RuntimeError(f"Random arm did not receive the same visual prompt {prompt_number} as guided")
+            if self.uniform or not getattr(self.args, "uniform_random", False):
+                del self.reference_masks[prompt_number]
             prefill, decode = json.loads(zlib.decompress(packed))
             positions = visual.nonzero().flatten().tolist()
             prefill_replay = {int(layer): Random(f"{drop_seed}:{layer}:any-vote").sample(positions, len(rows))
@@ -239,7 +243,8 @@ class TritonRun(PrefillRun):
             )
             source = DecodeBudgets()
             source.steps.update({int(layer): steps for layer, steps in decode.items()})
-            decode_replay = DecodeBudgets(Random(f"{drop_seed}:decode"), source, sample_keys=True)
+            decode_replay = DecodeBudgets(Random(f"{drop_seed}:decode"), source, sample_keys=True,
+                                          uniform=self.uniform)
         self.policy = TritonGuidedAttention(
             visual, self.num_layers, self.decode_tokens, self.args.prefill_lambda, self.args.decode_lambda,
             audit=True, prefill_replay=prefill_replay, decode_replay=decode_replay,
@@ -322,7 +327,7 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     task_config = prepared_task
     if task_config is None:
         task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
-    use_triton = getattr(args, "guided_backend", "torch") == "triton" and arm in ("guided", "random")
+    use_triton = getattr(args, "guided_backend", "torch") == "triton" and arm in ("guided", "random", "uniform")
     runs = []
     if use_triton and not latency_only:
         if prepared_task is None:
@@ -452,8 +457,9 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
                     prompt_sha256=latency_prompt_ids.hexdigest(), samples=samples)
     if not runs[0].counts["visual_prompts"]:
         raise RuntimeError(f"{task}: no image prompts reached BLASST")
-    if arm == "random" and any(reference_masks.values()):
-        raise RuntimeError(f"{task}: random arm did not evaluate every reference visual prompt")
+    last_control = "uniform" if getattr(args, "uniform_random", False) else "random"
+    if arm == last_control and any(reference_masks.values()):
+        raise RuntimeError(f"{task}: {arm} arm did not evaluate every reference visual prompt")
     metrics = {key: float(value)
                for key, value in report["results"][task].items()
                if "," in key and "_stderr" not in key and isinstance(value, Real)}
@@ -492,6 +498,8 @@ def main():
     add_guided_kernel_arguments(parser)
     parser.add_argument("--skip-torch-guided", action="store_true",
                         help="omit the PyTorch guided reference arm from a Triton comparison")
+    parser.add_argument("--uniform-random", action="store_true",
+                        help="add a Triton random arm that keeps the same share of visual keys in every decode head")
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
     parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
     parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
@@ -510,6 +518,8 @@ def main():
         parser.error("--guided-backend triton requires --comparison combined")
     if args.skip_torch_guided and not use_triton:
         parser.error("--skip-torch-guided requires --guided-backend triton")
+    if args.uniform_random and (not use_triton or args.latency_only):
+        parser.error("--uniform-random requires --guided-backend triton and an accuracy run")
     if guided_kernel_options(args) and not use_triton:
         parser.error("guided kernel tuning options require --guided-backend triton")
     if args.latency_tokens is not None and (not use_triton or args.latency_tokens < 2):
@@ -609,6 +619,8 @@ def main():
         settings.pop("latency_only")
     if not args.skip_torch_guided:
         settings.pop("skip_torch_guided")
+    if not args.uniform_random:
+        settings.pop("uniform_random")
     if args.comparison == "post-blasst-tiles":
         settings["tile_size"] = args.tile_size
     settings["random_control"] = {
@@ -629,6 +641,8 @@ def main():
             result["arm_backends"]["baseline"] = "modelopt-triton"
         if args.skip_torch_guided:
             result["arm_backends"].pop("guided_torch")
+        if args.uniform_random:
+            result["arm_backends"]["uniform"] = "triton"
     if args.latency_only:
         settings.pop("random_control")
         result["arm_backends"] = {"baseline": args.latency_baseline, "guided": "triton"}
@@ -667,6 +681,8 @@ def main():
         arms = ("baseline", "guided_torch", "guided", "random") if use_triton else ("baseline", "guided", "random")
         if args.skip_torch_guided:
             arms = tuple(arm for arm in arms if arm != "guided_torch")
+        if args.uniform_random:
+            arms += ("uniform",)
         for arm in arms:
             print(f"Evaluating {name} / {arm}", flush=True)
             side_output = output.parent / f"{output.stem}-details" / name / arm
@@ -679,7 +695,8 @@ def main():
             tile_fields = ("post_blasst_vv_candidates", "post_blasst_vv_tiles_dropped")
             if any(results["guided"]["counts"][key] != results["random"]["counts"][key] for key in tile_fields):
                 raise RuntimeError(f"{name}: guided and random post-BLASST tile budgets differ")
-        if use_triton and results["guided"]["counts"]["dropped_rows"] != results["random"]["counts"]["dropped_rows"]:
+        if use_triton and any(results[arm]["counts"]["dropped_rows"] != results["guided"]["counts"]["dropped_rows"]
+                              for arm in arms if arm in ("random", "uniform")):
             raise RuntimeError(f"{name}: Triton prefill row budgets differ")
         baseline = results["baseline"]["score"]
         for arm in results.values():
@@ -759,6 +776,11 @@ def main():
         ratios = [row["arms"][arm]["percent_of_baseline"] for arm in ("random", "guided")]
         formatted = ["—" if ratio is None else f"{ratio:.2f}%" for ratio in ratios]
         print(" | ".join([name, *formatted, row["winner"]]))
+    if args.uniform_random:
+        print("Benchmark | Guided | Random, guided per-head budget | Random, uniform budget (% of baseline)")
+        for name, row in result["benchmarks"].items():
+            ratios = [row["arms"][arm]["percent_of_baseline"] for arm in ("guided", "random", "uniform")]
+            print(" | ".join([name, *("—" if ratio is None else f"{ratio:.2f}%" for ratio in ratios)]))
     print(f"Wrote benchmark report to {output}")
 
 

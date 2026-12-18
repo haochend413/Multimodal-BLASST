@@ -310,6 +310,12 @@ matched random. MME samples 25 complete pairs with all categories represented.
 The report includes actual prefill QK tiles skipped and visual decode key
 and tile counts for both Triton arms.
 
+Add `--uniform-random` for a second random arm. The matched random arm copies
+how many visual keys guided keeps in each decode head. The uniform arm keeps
+the same total per layer and token but spreads it evenly over the heads, so it
+does not inherit which heads look at the image. Both arms gate the same random
+prefill rows. Selected keys in the uniform arm skip the BLASST fallback cutoff.
+
 Add `--latency-tokens 16` to also measure TTFT and TPOT on the same processed
 prompts. The accuracy arms keep the task's generation settings. The timed
 pass uses a fixed output length, warms up both arms on each prompt, and

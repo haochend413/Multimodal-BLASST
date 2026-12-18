@@ -78,11 +78,12 @@ def random_prefill_gate(visual_positions, guided, rng):
 class DecodeBudgets:
     """Record visual choices and replay either tile-width budgets or key counts."""
 
-    def __init__(self, rng=None, source=None, *, sample_keys=False):
+    def __init__(self, rng=None, source=None, *, sample_keys=False, uniform=False):
         self.steps = defaultdict(list)
         self.source = source
         self.rng = rng
         self.sample_keys = sample_keys
+        self.uniform = uniform
         self.tail_head_steps = 0
         self.tiles_reassigned = 0
         self.keys_reassigned = 0
@@ -132,6 +133,18 @@ class DecodeBudgets:
                 self.tiles_reassigned += sum(not keep[i] for i in sampled)
         return randomized.to(selected.device), torch.tensor(prior_fallback, device=fallback.device)
 
+    @staticmethod
+    def _spread(keep, visible, generator):
+        """Give every head the same keep rate while preserving the layer's total key count."""
+        total = visible.sum().clamp(min=1)
+        share = keep.sum() * visible
+        even = share // total
+        # Break ties between heads at random when the total does not divide evenly.
+        remainder = (share % total).double() + torch.rand(keep.shape, dtype=torch.float64, device=keep.device,
+                                                           generator=generator)
+        rank = remainder.argsort(dim=0, descending=True).argsort(dim=0)
+        return even + (rank < keep.sum() - even.sum())
+
     def select_keys(self, layer, allowed, columns, selected, fallback):
         reference = self._replay(layer, self._widths(allowed, columns, selected))
         if reference is None:
@@ -140,6 +153,9 @@ class DecodeBudgets:
         guided = allowed & torch.tensor(chosen, device=allowed.device)[:, columns]
         keep = guided.sum(-1, keepdim=True)
         generator = torch.Generator(device=allowed.device).manual_seed(self.rng.getrandbits(63))
+        if self.uniform:
+            keep = self._spread(keep, allowed.sum(-1, keepdim=True), generator)
+            prior_fallback = [False] * len(prior_fallback)
         lottery = torch.rand(allowed.shape, dtype=torch.float64, device=allowed.device, generator=generator)
         order = lottery.masked_fill(~allowed, -1.).argsort(dim=-1, descending=True)
         in_budget = torch.arange(allowed.shape[-1], device=allowed.device) < keep
