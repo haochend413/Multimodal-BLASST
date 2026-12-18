@@ -19,7 +19,7 @@ import triton_guided
 from triton_guided_fused import FusedTritonGuidedAttention
 
 OriginalGuidedAttention = triton_guided.TritonGuidedAttention
-SCOPE = {"prefill": "guided_profile_prefill", "decode": "guided_profile_decode"}
+SCOPE = {"prefill": "VL-BLASST PROFILE PREFILL", "decode": "VL-BLASST PROFILE DECODE"}
 KERNEL_NAMES = ("_prefill", "_decode_text", "_decode_attend", "_decode_fused", "_merge_decode", "_attn_fwd")
 
 
@@ -55,6 +55,10 @@ def profile_generation(original, model, inputs, tokens):
     for event in prof.events():
         if event.device_type != torch.autograd.DeviceType.CUDA:
             continue
+        # Kineto can project record_function annotations onto the GPU timeline.
+        # Those ranges are not launches and must not enter the kernel summary.
+        if event.is_user_annotation or event.name in SCOPE.values():
+            continue
         name = next((name for name in KERNEL_NAMES if name in event.name), None)
         if name is not None:
             kernels[name]["calls"] += 1
@@ -86,6 +90,11 @@ def main():
         parser.error("Profiling requires --latency-only")
     if args.unprofiled and args.profile_output:
         parser.error("--profile-output requires profiling")
+    if args.profile_output and not any(
+        arg == "--output" or arg.startswith("--output=") for arg in benchmark_args
+    ):
+        benchmark_output = args.profile_output.with_name(args.profile_output.stem + "-benchmark.json")
+        benchmark_args.extend(("--output", str(benchmark_output)))
     if args.variant == "fused":
         triton_guided.TritonGuidedAttention = FusedTritonGuidedAttention
 
