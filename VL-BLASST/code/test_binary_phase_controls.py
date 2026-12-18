@@ -255,6 +255,7 @@ def test_combined_benchmark_evaluator_runs_both_gates_on_the_prepared_task(monke
             return dict(tv_guided_vv=dict(visual_query_tokens=8, visual_query_tokens_selected=6,
                                           visual_query_tokens_gateable=4, triton_prefill_qk_tiles_bypassed=1),
                         decode_visual_links=dict(decode_visual_keys=8, decode_visual_keys_bypassed=4),
+                        attention_tiles=dict(prefill_tiles=4, prefill_tiles_skipped=1, decode_tiles=8, decode_tiles_skipped=2),
                         prefill_gate=self.drops, decode_budgets=self.budgets)
 
     monkeypatch.setitem(sys.modules, "triton_guided", Namespace(TritonGuidedAttention=Fused))
@@ -306,7 +307,7 @@ def test_suite_latency_generations_do_not_change_scored_prompt_counts(
         scored_with_fused.append(kwargs["phase"])
         return kwargs["query"].transpose(1, 2)
 
-    monkeypatch.setattr(suite, "modelopt_triton_attention", lambda *_: fused_hook)
+    monkeypatch.setattr(suite, "modelopt_triton_attention", lambda *_, **__: fused_hook)
 
     class Model(torch.nn.Module):
         config = Namespace(image_token_id=99, video_token_id=100, text_config=Namespace(num_hidden_layers=1))
@@ -362,7 +363,7 @@ def test_suite_latency_generations_do_not_change_scored_prompt_counts(
     else:
         assert result["counts"]["visual_prompts"] == 2
     assert result["latency"]["requests"] == 2
-    assert result["latency"]["speedup_p50"] == {"ttft": 2, "tpot": 2}
+    assert result["latency"]["speedup_p50"] == {"ttft": 2, "tpot": 2, "total": 2}
     assert "generate" not in vars(model.model)
 
 

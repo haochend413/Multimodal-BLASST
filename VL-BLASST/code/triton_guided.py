@@ -33,7 +33,7 @@ def _exp(value, EXP2: tl.constexpr):
 
 @triton.jit
 def _prefill_tile(K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
-                  maximum, denominator, numerator, history, seen, kind, tile, kv_head, head, has_text,
+                  maximum, denominator, numerator, history, seen, attended, kind, tile, kv_head, head, has_text,
                   N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN,
                   MASK_SCALE: tl.constexpr, PROMPT_TILES: tl.constexpr, TILE_GATE: tl.constexpr,
                   D: tl.constexpr, MASK_KIND: tl.constexpr, B: tl.constexpr, REPLAY: tl.constexpr,
@@ -95,7 +95,8 @@ def _prefill_tile(K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allo
             v = tl.load(v_ptrs)
         numerator = tl.dot(p.to(v.dtype), v, numerator * alpha[:, None])
         denominator = denominator * alpha + tl.sum(p, 1)
-    return updated_max, denominator, numerator, history, seen
+        attended += 1
+    return updated_max, denominator, numerator, history, seen, attended
 
 
 @triton.jit
@@ -118,6 +119,7 @@ def _prefill_rows(Q, K, V, Out, Visual, Kinds, Votes, Links, Seen, TileLinks, Ti
     history = tl.full((Q_SIZE,), 0, tl.uint64)
     seen = tl.full((Q_SIZE,), False, tl.int1)
     bypassed = tl.full((), 0, tl.int32)
+    attended = tl.full((), 0, tl.int32)
 
     if active:
         query_allowed = row < N
@@ -128,18 +130,18 @@ def _prefill_rows(Q, K, V, Out, Visual, Kinds, Votes, Links, Seen, TileLinks, Ti
         for tile in range(q_tile):
             kind = tl.load(Kinds + tile)
             if TILE_GATE:
-                maximum, denominator, numerator, history, seen = _prefill_tile(
+                maximum, denominator, numerator, history, seen, attended = _prefill_tile(
                     K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
-                    maximum, denominator, numerator, history, seen, kind, tile, kv_head, head, has_text,
+                    maximum, denominator, numerator, history, seen, attended, kind, tile, kv_head, head, has_text,
                     N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE, PROMPT_TILES,
                     TILE_GATE, D, MASK_KIND, B, REPLAY, EXP2, False,
                 )
             else:
                 # Our gate can reject the entire tile before K is loaded or QK is issued.
                 if has_kept_row | (kind != 2):
-                    maximum, denominator, numerator, history, seen = _prefill_tile(
+                    maximum, denominator, numerator, history, seen, attended = _prefill_tile(
                         K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
-                        maximum, denominator, numerator, history, seen, kind, tile, kv_head, head, has_text,
+                        maximum, denominator, numerator, history, seen, attended, kind, tile, kv_head, head, has_text,
                         N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE, PROMPT_TILES,
                         TILE_GATE, D, MASK_KIND, B, REPLAY, EXP2, False,
                     )
@@ -148,17 +150,17 @@ def _prefill_rows(Q, K, V, Out, Visual, Kinds, Votes, Links, Seen, TileLinks, Ti
         # Only the last tile needs causal and end-of-prompt checks.
         kind = tl.load(Kinds + q_tile)
         if TILE_GATE:
-            maximum, denominator, numerator, history, seen = _prefill_tile(
+            maximum, denominator, numerator, history, seen, attended = _prefill_tile(
                 K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
-                maximum, denominator, numerator, history, seen, kind, q_tile, kv_head, head, has_text,
+                maximum, denominator, numerator, history, seen, attended, kind, q_tile, kv_head, head, has_text,
                 N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE, PROMPT_TILES,
                 TILE_GATE, D, MASK_KIND, B, REPLAY, EXP2, True,
             )
         else:
             if has_kept_row | (kind != 2):
-                maximum, denominator, numerator, history, seen = _prefill_tile(
+                maximum, denominator, numerator, history, seen, attended = _prefill_tile(
                     K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
-                    maximum, denominator, numerator, history, seen, kind, q_tile, kv_head, head, has_text,
+                    maximum, denominator, numerator, history, seen, attended, kind, q_tile, kv_head, head, has_text,
                     N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE, PROMPT_TILES,
                     TILE_GATE, D, MASK_KIND, B, REPLAY, EXP2, True,
                 )
@@ -183,6 +185,7 @@ def _prefill_rows(Q, K, V, Out, Visual, Kinds, Votes, Links, Seen, TileLinks, Ti
                 tl.atomic_add(Votes + key_tiles, 1, voted & (key_tiles < PROMPT_TILES), sem="relaxed")
     if AUDIT:
         tl.store(Audit + head * tl.num_programs(1) + q_tile, bypassed)
+        tl.store(Audit + (HEADS + head) * tl.num_programs(1) + q_tile, attended)
 
 
 @triton.jit
@@ -346,6 +349,7 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask, Rando
     computed_bits = tl.full((), 0, tl.uint64)
     computed_keys = tl.full((), 0, tl.int32)
     computed_tiles = tl.full((), 0, tl.int32)
+    attended = tl.full((), 0, tl.int32)
     begin = 0
     end = tl.cdiv(N, B)
     if SPLITS > 1:
@@ -408,27 +412,31 @@ def _decode_attend(Q, K, V, Scores, Out, Visual, Kinds, Links, Seen, Mask, Rando
             numerator = numerator * alpha + tl.sum(p[:, None] * v, 0)
             denominator = denominator * alpha + tl.sum(p, 0)
             maximum = updated_max
+            if AUDIT:
+                attended += 1
     if SPLITS == 1:
         tl.store(Out + head * D + dims, numerator / tl.where(denominator > 0, denominator, 1.0))
         _store_decode_history(Links, Seen, TileLinks, TileSeen, N, head, current_links, current_seen,
                               CAPACITY, B, TILE_GATE)
         if AUDIT:
-            tl.store(Audit + head * 4, computed_bits)
-            tl.store(Audit + head * 4 + 1, fallback)
-            tl.store(Audit + head * 4 + 2, computed_keys)
-            tl.store(Audit + head * 4 + 3, computed_tiles)
+            tl.store(Audit + head * 5, computed_bits)
+            tl.store(Audit + head * 5 + 1, fallback)
+            tl.store(Audit + head * 5 + 2, computed_keys)
+            tl.store(Audit + head * 5 + 3, computed_tiles)
+            tl.store(Audit + head * 5 + 4, attended)
     else:
         part = head * SPLITS + split
         tl.store(Partial + part * (D + 2) + dims, numerator)
         tl.store(Partial + part * (D + 2) + D, maximum)
         tl.store(Partial + part * (D + 2) + D + 1, denominator)
-        tl.store(PartialMetadata + part * 6, current_links)
-        tl.store(PartialMetadata + part * 6 + 1, current_seen)
+        tl.store(PartialMetadata + part * 7, current_links)
+        tl.store(PartialMetadata + part * 7 + 1, current_seen)
         if AUDIT:
-            tl.store(PartialMetadata + part * 6 + 2, computed_bits)
-            tl.store(PartialMetadata + part * 6 + 3, fallback)
-            tl.store(PartialMetadata + part * 6 + 4, computed_keys)
-            tl.store(PartialMetadata + part * 6 + 5, computed_tiles)
+            tl.store(PartialMetadata + part * 7 + 2, computed_bits)
+            tl.store(PartialMetadata + part * 7 + 3, fallback)
+            tl.store(PartialMetadata + part * 7 + 4, computed_keys)
+            tl.store(PartialMetadata + part * 7 + 5, computed_tiles)
+            tl.store(PartialMetadata + part * 7 + 6, attended)
 
 
 @triton.jit
@@ -445,14 +453,15 @@ def _merge_decode(Partial, Metadata, Out, Links, Seen, TileLinks, TileSeen, Audi
     numerator = tl.load(Partial + part[:, None] * (D + 2) + dims[None, :])
     result = tl.sum(numerator * scale[:, None], 0) / tl.where(denominator > 0, denominator, 1.0)
     tl.store(Out + head * D + dims, result)
-    links = tl.reduce(tl.load(Metadata + part * 6).to(tl.uint64), 0, _or)
-    seen = tl.max(tl.load(Metadata + part * 6 + 1).to(tl.int32), 0) != 0
+    links = tl.reduce(tl.load(Metadata + part * 7).to(tl.uint64), 0, _or)
+    seen = tl.max(tl.load(Metadata + part * 7 + 1).to(tl.int32), 0) != 0
     _store_decode_history(Links, Seen, TileLinks, TileSeen, N, head, links, seen, CAPACITY, B, TILE_GATE)
     if AUDIT:
-        tl.store(Audit + head * 4, tl.reduce(tl.load(Metadata + part * 6 + 2).to(tl.uint64), 0, _or))
-        tl.store(Audit + head * 4 + 1, tl.load(Metadata + head * SPLITS * 6 + 3))
-        tl.store(Audit + head * 4 + 2, tl.sum(tl.load(Metadata + part * 6 + 4), 0))
-        tl.store(Audit + head * 4 + 3, tl.sum(tl.load(Metadata + part * 6 + 5), 0))
+        tl.store(Audit + head * 5, tl.reduce(tl.load(Metadata + part * 7 + 2).to(tl.uint64), 0, _or))
+        tl.store(Audit + head * 5 + 1, tl.load(Metadata + head * SPLITS * 7 + 3))
+        tl.store(Audit + head * 5 + 2, tl.sum(tl.load(Metadata + part * 7 + 4), 0))
+        tl.store(Audit + head * 5 + 3, tl.sum(tl.load(Metadata + part * 7 + 5), 0))
+        tl.store(Audit + head * 5 + 4, tl.sum(tl.load(Metadata + part * 7 + 6), 0))
 
 
 _PIPELINE_CONFIGS = [triton.Config({}, num_warps=warps, num_stages=stages)
@@ -574,13 +583,13 @@ class TritonGuidedAttention:
         if self.kv_splits > 1 and self.max_length >= GUIDED_KV_SPLIT_MIN_TOKENS:
             self.partial = torch.empty((heads, self.kv_splits, query.shape[-1] + 2), device=device,
                                        dtype=torch.float32)
-            self.partial_metadata = torch.empty((heads, self.kv_splits, 6), device=device, dtype=torch.int64)
+            self.partial_metadata = torch.empty((heads, self.kv_splits, 7), device=device, dtype=torch.int64)
         if self.audit:
             layers = len(self.lengths)
             steps = self.max_length - self.prompt
             tiles = triton.cdiv(self.prompt, TILE)
-            self.prefill_audit = torch.empty((layers, heads, tiles), dtype=torch.int32, device=device)
-            self.decode_audit = torch.empty((layers, steps, heads, 4), dtype=torch.int64, device=device)
+            self.prefill_audit = torch.empty((layers, 2, heads, tiles), dtype=torch.int32, device=device)
+            self.decode_audit = torch.empty((layers, steps, heads, 5), dtype=torch.int64, device=device)
             self.widths = torch.zeros((layers, steps, heads, tiles), dtype=torch.int16, device=device)
             self.visual_positions = self.visual.nonzero().flatten()
             self.visual_tiles, self.visual_columns = torch.unique(self.visual_positions // TILE, return_inverse=True)
@@ -631,7 +640,7 @@ class TritonGuidedAttention:
                     dropped = ~row.bool()
                 drops[layer] = (self.visual & dropped).nonzero().flatten().tolist()
         ranks = {position: rank for rank, position in enumerate(positions, start=1)}
-        _, heads, tiles = self.prefill_audit.shape
+        _, _, heads, tiles = self.prefill_audit.shape
         vv_pairs = len(positions) * (len(positions) + 1) // 2
         prefill = dict(
             visual_query_tokens=len(positions) * len(self.lengths),
@@ -640,7 +649,7 @@ class TritonGuidedAttention:
             vv_pairs=vv_pairs * len(self.lengths),
             vv_pairs_bypassed=sum(ranks[position] for rows in drops.values() for position in rows),
             triton_prefill_qk_tiles=tiles * (tiles + 1) // 2 * len(self.lengths) * heads,
-            triton_prefill_qk_tiles_bypassed=int(self.prefill_audit.sum()),
+            triton_prefill_qk_tiles_bypassed=int(self.prefill_audit[:, 0].sum()),
         )
         if self.tile_gate:
             dropped_tiles = [{position // TILE for position in rows} for rows in drops.values()]
@@ -682,7 +691,18 @@ class TritonGuidedAttention:
             decode_visual_keys=visible,
             decode_visual_keys_bypassed=visible - int(computed.sum()),
         )
-        return dict(tv_guided_vv=prefill, decode_visual_links=decode, visual_positions=positions,
+        # BLASST's sparsity: tiles that never reach softmax and V, whether the gate or the cutoff skipped them.
+        decode_tiles = observed.shape[0] * heads * sum(
+            triton.cdiv(self.prompt + step, TILE) for step in range(1, steps + 1)
+        )
+        attention_tiles = dict(
+            prefill_tiles=prefill["triton_prefill_qk_tiles"],
+            prefill_tiles_skipped=prefill["triton_prefill_qk_tiles"] - int(self.prefill_audit[:, 1].sum()),
+            decode_tiles=decode_tiles,
+            decode_tiles_skipped=decode_tiles - int(observed[..., 4].sum()),
+        )
+        return dict(tv_guided_vv=prefill, decode_visual_links=decode, attention_tiles=attention_tiles,
+                    visual_positions=positions,
                     prefill_gate=drops, decode_budgets=budgets)
 
     def __call__(self, *, layer, phase, query, key, value, attention_mask, scaling):

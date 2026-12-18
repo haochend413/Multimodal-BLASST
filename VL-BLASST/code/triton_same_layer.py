@@ -216,6 +216,9 @@ class SameLayerTritonGuidedAttention(FusedTritonGuidedAttention):
         self.prefill_replay = {0: []}
         trace = super().audit_result()
         self.prefill_replay = None
+        # This gate's prefill launches do not count attended tiles.
+        for key in ("prefill_tiles", "prefill_tiles_skipped"):
+            del trace["attention_tiles"][key]
 
         dropped = self.dropped.cpu()
         visual_counts, sizes = torch.tensor(self.visual_counts), torch.tensor(self.tile_sizes)

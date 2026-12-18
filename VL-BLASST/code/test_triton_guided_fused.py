@@ -64,5 +64,9 @@ def test_fused_decode_matches_existing_policy(tile_vote_fraction, mask_kind, exp
                 assert torch.equal(fused.decode_audit[layer, step - 1], original.decode_audit[layer, step - 1])
                 assert torch.equal(fused.widths[layer, step - 1], original.widths[layer, step - 1])
 
+    tile_counts = fused.audit_result()["attention_tiles"]
+    assert tile_counts == original.audit_result()["attention_tiles"]
+    assert tile_counts["decode_tiles"] == layers * heads * sum(-(-(prompt + step) // 128) for step in range(1, tokens))
+    assert 0 < tile_counts["decode_tiles_skipped"] < tile_counts["decode_tiles"]
     assert fused.audit_result()["decode_visual_links"] == original.audit_result()["decode_visual_links"]
     assert not hasattr(fused, "scores")

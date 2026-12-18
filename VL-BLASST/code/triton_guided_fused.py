@@ -102,6 +102,7 @@ def _decode_fused(Q, K, V, Out, Visual, Kinds, Links, Seen, Mask,
     computed_bits = tl.full((), 0, tl.uint64)
     computed_keys = tl.full((), 0, tl.int32)
     computed_tiles = tl.full((), 0, tl.int32)
+    attended = tl.full((), 0, tl.int32)
     for tile in range(tl.cdiv(N, B)):
         col = tile * B + lane
         bit = tl.full((), 1, tl.uint64) << tile
@@ -159,14 +160,17 @@ def _decode_fused(Q, K, V, Out, Visual, Kinds, Links, Seen, Mask,
             numerator = numerator * alpha + tl.sum(p[:, None] * v, 0)
             denominator = denominator * alpha + tl.sum(p, 0)
             maximum = updated_max
+            if AUDIT:
+                attended += 1
     tl.store(Out + head * D + dims, numerator / tl.where(denominator > 0, denominator, 1.0))
     _store_decode_history(Links, Seen, TileLinks, TileSeen, N, head, current_links, current_seen,
                           CAPACITY, B, TILE_GATE)
     if AUDIT:
-        tl.store(Audit + head * 4, computed_bits)
-        tl.store(Audit + head * 4 + 1, fallback)
-        tl.store(Audit + head * 4 + 2, computed_keys)
-        tl.store(Audit + head * 4 + 3, computed_tiles)
+        tl.store(Audit + head * 5, computed_bits)
+        tl.store(Audit + head * 5 + 1, fallback)
+        tl.store(Audit + head * 5 + 2, computed_keys)
+        tl.store(Audit + head * 5 + 3, computed_tiles)
+        tl.store(Audit + head * 5 + 4, attended)
 
 
 _FUSED_CONFIGS = [

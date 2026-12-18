@@ -219,13 +219,14 @@ def test_tile_votes_match_per_pair_counting(monkeypatch, fraction, mask_kind, au
     if mask_kind == "bool":
         allowed[:, 64:96] = False
         mask = allowed[None, None].to(device)
-    hook = kernels.TritonGuidedAttention(visual, layers, 2, lam, lam, tile_vote_fraction=fraction, autotune=autotune)
+    hook = kernels.TritonGuidedAttention(visual, layers, 2, lam, lam, audit=True, tile_vote_fraction=fraction,
+                                         autotune=autotune)
 
     position = torch.arange(n)
     key_tile = position // tile
     tiles = int(key_tile[-1]) + 1
     raw = (q[0].float() @ k[0].float().transpose(-1, -2)).cpu() / dim ** .5
-    previous = None
+    previous, attended = None, 0
     for layer in range(layers):
         out = hook(layer=layer, phase="prefill", query=q, key=k, value=v, attention_mask=mask,
                    scaling=dim ** -.5)
@@ -249,6 +250,7 @@ def test_tile_votes_match_per_pair_counting(monkeypatch, fraction, mask_kind, au
                 rows = key_tile == row_tile
                 votes[column] += kept[:, rows].flatten(1).any(1).sum()
                 eligible[column] += pairs[:, rows].flatten(1).any(1).sum()
+                attended += int(row_keeps[:, rows].any(1).sum())
                 # BLASST drops a tile only when every query row fails its cutoff.
                 weights = block[:, rows].double().exp() * row_keeps[:, rows].any(1)[:, None, None]
                 expected[:, rows] += (weights @ v[0, :, keys.to(device)].double().cpu()).float()
@@ -260,6 +262,9 @@ def test_tile_votes_match_per_pair_counting(monkeypatch, fraction, mask_kind, au
         expected /= torch.where(total > 0, total, 1.)[..., None]
         torch.testing.assert_close(out[0].transpose(0, 1).float().cpu(), expected, atol=.02, rtol=.02)
         previous = votes, eligible
+    tile_counts = hook.audit_result()["attention_tiles"]
+    assert tile_counts["prefill_tiles"] == layers * heads * tiles * (tiles + 1) // 2
+    assert tile_counts["prefill_tiles"] - tile_counts["prefill_tiles_skipped"] == attended
     assert 0 < votes.sum() < eligible.sum()
     assert dropped[96:128].all()
     if not fraction:

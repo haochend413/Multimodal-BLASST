@@ -187,7 +187,7 @@ def test_vizwiz_lf_modelopt_triton_timing_only_uses_seeded_manifest(tmp_path, mo
     report = json.loads(output.read_text())
     Random(7).shuffle(samples)
     assert visited == [sample["id"] for sample in samples[:2]]
-    assert report["latency"]["speedup_p50"] == {"ttft": 2, "tpot": 2}
+    assert report["latency"]["speedup_p50"] == {"ttft": 2, "tpot": 2, "total": 2}
     assert report["latency"]["protocol"]["guided_kernel"] == dict(autotune=True, exp2=True, kv_splits=4)
     assert "summary" not in report
     attention_study.main()
@@ -256,7 +256,7 @@ def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_p
     assert guided["triton_prefill_qk_tile_bypass_pct"] == 25
     if measure_latency:
         assert report["latency_protocol"]["baseline"] == "torch"
-        assert report["latency"]["speedup_p50"] == {"ttft": 1, "tpot": 1}
+        assert report["latency"]["speedup_p50"] == {"ttft": 1, "tpot": 1, "total": 1}
         assert report["summary"]["baseline"]["mean_generated_tokens"] == 3
 
 

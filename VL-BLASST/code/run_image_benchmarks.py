@@ -295,6 +295,7 @@ class TritonRun(PrefillRun):
         self.counts["gateable_rows"] += prefill["visual_query_tokens_gateable"]
         self.counts["dropped_rows"] += prefill["visual_query_tokens"] - prefill["visual_query_tokens_selected"]
         self.counts.update(trace["decode_visual_links"])
+        self.counts.update(trace["attention_tiles"])
         budgets = trace["decode_budgets"]
         if self.arm == "guided":
             packed = zlib.compress(json.dumps((trace["prefill_gate"], budgets.steps), separators=(",", ":")).encode())
@@ -392,6 +393,8 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
     ba.STATE["collect_stats"] = False
     measuring = False
     scoring_hook = None
+    baseline_tiles = {phase: Counter(tiles=0, tiles_skipped=0, audited_calls=0, dense_calls=0)
+                      for phase in ("prefill", "decode")}
     latency_cases = []
     latency_prompt_ids = sha256()
     hf_model = model.model
@@ -412,6 +415,7 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
             if fused_baseline or (fused_accuracy and not visual.any()):
                 scoring_hook = modelopt_triton_attention(
                     args.prefill_lambda, args.decode_lambda, inputs, inputs["max_new_tokens"],
+                    sparsity_counts=baseline_tiles if fused_baseline and visual.any() else None,
                 )
             try:
                 output = None if latency_only else original_generate(**inputs)
@@ -495,9 +499,14 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
                for key, value in report["results"][task].items()
                if "," in key and "_stderr" not in key and isinstance(value, Real)}
     counts = {key: value for run in runs for key, value in run.counts.items()}
+    if fused_baseline:
+        counts.update({f"{phase}_{key}": tiles[key] for phase, tiles in baseline_tiles.items()
+                       for key in ("tiles", "tiles_skipped")})
     result = dict(metrics=metrics, counts=counts, prompt_sha256=runs[0].prompt_ids.hexdigest(),
                   generation=report["configs"][task].get("generation_kwargs"),
                   samples=report["n-samples"][task])
+    result["sparsity"] = {phase: counts[f"{phase}_tiles_skipped"] / counts[f"{phase}_tiles"]
+                          for phase in ("prefill", "decode") if counts.get(f"{phase}_tiles")}
     if ocr_scores is not None:
         key = "ocrbench_accuracy,none"
         result["native_ocrbench_score"] = metrics[key]
@@ -767,6 +776,11 @@ def main():
         print(f"{name} · " + " · ".join(f"{arm} {values['score']:.4g}" for arm, values in results.items()))
         if latency_protocol is not None:
             print_guided_latency(result["benchmarks"][name]["latency"])
+        for phase in ("prefill", "decode"):
+            rates = {arm: values["sparsity"][phase] for arm, values in results.items() if phase in values["sparsity"]}
+            if rates:
+                print(f"{phase.capitalize()} sparsity (tiles skipping softmax and V) · "
+                      + " · ".join(f"{arm} {rate:.2%}" for arm, rate in rates.items()))
         if use_triton:
             guided_counts = results["guided"]["counts"]
             print(f"Prefill QK tiles bypassed: guided {guided_counts['triton_prefill_qk_tiles_bypassed']:,}/"

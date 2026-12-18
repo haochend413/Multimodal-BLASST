@@ -380,6 +380,7 @@ def guided_latency_summary(cases, protocol):
                 speedup_p50={
                     "ttft": arms["baseline"]["first_token_seconds_p50"] / arms["guided"]["first_token_seconds_p50"],
                     "tpot": arms["baseline"]["tpot_seconds_p50"] / arms["guided"]["tpot_seconds_p50"],
+                    "total": arms["baseline"]["generation_seconds_p50"] / arms["guided"]["generation_seconds_p50"],
                 })
 
 
@@ -408,6 +409,8 @@ def print_guided_latency(report):
     for arm, label in (("baseline", baseline_label), ("guided", "Triton guided")):
         stats = report["arms"][arm]
         print(f"  {label} · TTFT p50 {stats['first_token_seconds_p50'] * 1000:.2f} ms · "
-              f"TPOT p50 {stats['tpot_seconds_p50'] * 1000:.2f} ms/token")
+              f"TPOT p50 {stats['tpot_seconds_p50'] * 1000:.2f} ms/token · "
+              f"Total p50 {stats['generation_seconds_p50'] * 1000:.2f} ms")
     speedup = report["speedup_p50"]
-    print(f"  Triton p50 speedup · TTFT {speedup['ttft']:.3f}× · TPOT {speedup['tpot']:.3f}×")
+    print(f"  Triton p50 speedup · TTFT {speedup['ttft']:.3f}× · TPOT {speedup['tpot']:.3f}× · "
+          f"Total {speedup['total']:.3f}×")
