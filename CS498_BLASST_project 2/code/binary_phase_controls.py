@@ -28,13 +28,16 @@ def add_guided_kernel_arguments(parser):
                         help="tune Triton warp counts and pipelining at fixed skip tile geometry")
     parser.add_argument("--guided-exp2", action="store_true", default=SUPPRESS,
                         help="use base-2 score units and exponentials in guided Triton attention")
-    parser.add_argument("--guided-kv-splits", type=int, choices=(1, 2, 4, 8), default=SUPPRESS,
+    decode = parser.add_mutually_exclusive_group()
+    decode.add_argument("--guided-kv-splits", type=int, choices=(1, 2, 4, 8), default=SUPPRESS,
                         help=f"KV splits for decode at {GUIDED_KV_SPLIT_MIN_TOKENS}+ cached positions (default: 1)")
+    decode.add_argument("--guided-megakernel", action="store_true", default=SUPPRESS,
+                        help="run each guided decode layer in one Triton launch")
 
 
 def guided_kernel_options(args):
     settings = vars(args)
-    return {key: settings[f"guided_{key}"] for key in ("autotune", "exp2", "kv_splits")
+    return {key: settings[f"guided_{key}"] for key in ("autotune", "exp2", "kv_splits", "megakernel")
             if f"guided_{key}" in settings}
 
 

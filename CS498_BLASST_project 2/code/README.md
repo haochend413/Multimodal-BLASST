@@ -618,7 +618,7 @@ on each prompt to keep Triton compilation outside the measured interval.
 The Triton path supports batch-one FP16/BF16, head sizes 64 and 128, and up
 to 8,192 prompt plus decode-cache positions.
 
-The two runners accept three independent tuning options with `--guided-backend triton`.
+The two runners accept four tuning options with `--guided-backend triton`.
 
 - `--guided-autotune` selects warp counts and pipeline stages at the existing
   128-token tile geometry. The per-prompt warmup runs the tuning trials. Set
@@ -628,6 +628,10 @@ The two runners accept three independent tuning options with `--guided-backend t
 - `--guided-kv-splits 4` splits work across KV ranges at 2,048 or more cached
   positions. Each split returns partial softmax accumulators and link bits.
   The merge combines them, and fallback heads process their tiles in order.
+- `--guided-megakernel` runs decode in one launch per layer instead of two, or
+  three with KV splits. One program per head scores and reduces the text tiles,
+  then visits the linked visual tiles. It cannot be combined with
+  `--guided-kv-splits`. Prefill always uses one launch per layer.
 
 For accuracy and skip verification, omit `--time-modelopt` and keep
 `--binary-mask-study --combined-only --guided-backend triton`. This evaluates

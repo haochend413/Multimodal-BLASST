@@ -281,6 +281,8 @@ def _default_output(args, manifest_sha256):
             parts.append("exp2")
         if options.get("kv_splits", 1) > 1:
             parts.append(f"kvsplit{options['kv_splits']}")
+        if options.get("megakernel"):
+            parts.append("megakernel")
         if args.latency_tokens is not None:
             parts.extend((f"timed{args.latency_tokens}", args.latency_baseline))
         if args.latency_only:

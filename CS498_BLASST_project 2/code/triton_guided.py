@@ -287,6 +287,134 @@ def _merge_decode(Partial, Metadata, Out, Links, Seen, Audit, N,
         tl.store(Audit + head * 4 + 3, tl.sum(tl.load(Metadata + part * 6 + 5), 0))
 
 
+@triton.jit
+def _fold(score, V, col, vs, dims, maximum, numerator, denominator, EXP2: tl.constexpr):
+    """Add one key tile to the online softmax, loading V only if a key survived."""
+    kept_max = tl.max(score, 0)
+    if kept_max > float("-inf"):
+        updated_max = tl.maximum(maximum, kept_max)
+        alpha = _exp(maximum - updated_max, EXP2)
+        p = _exp(score - updated_max, EXP2)
+        v = tl.load(V + col[:, None] * vs + dims[None, :], (score > float("-inf"))[:, None], 0).to(tl.float32)
+        numerator = numerator * alpha + tl.sum(p[:, None] * v, 0)
+        denominator = denominator * alpha + tl.sum(p, 0)
+        maximum = updated_max
+    return maximum, numerator, denominator
+
+
+@triton.jit
+def _decode_mega(Q, K, V, Out, Visual, Kinds, Links, Seen, Mask, RandomKeys, RandomFallback, Audit, Widths,
+                 N, PROMPT, qh, kh, ks, vh, vs, mh, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE: tl.constexpr,
+                 GROUP: tl.constexpr, D: tl.constexpr, CAPACITY: tl.constexpr, MASK_KIND: tl.constexpr,
+                 B: tl.constexpr, AUDIT: tl.constexpr, REPLAY: tl.constexpr, PROMPT_TILES: tl.constexpr,
+                 EXP2: tl.constexpr):
+    """Run text scoring, link lookup, and visual attention for one head in one program."""
+    head = tl.program_id(0)
+    K += (head // GROUP) * kh
+    V += (head // GROUP) * vh
+    lane = tl.arange(0, B)
+    dims = tl.arange(0, D)
+    slots = tl.arange(0, CAPACITY // B)
+    q = tl.load(Q + head * qh + dims).to(tl.float32)
+    maximum = tl.full((), float("-inf"), tl.float32)
+    denominator = tl.full((), 0, tl.float32)
+    numerator = tl.full((D,), 0, tl.float32)
+    text_max = tl.full((), float("-inf"), tl.float32)
+    text_tile_max = tl.full((CAPACITY // B,), float("-inf"), tl.float32)
+    wanted = tl.full((), 0, tl.uint64)
+    has_history = tl.full((), False, tl.int1)
+
+    # A text tile's cutoff depends only on tiles to its left, so its decision is
+    # final here and its keys and links can be consumed without storing scores.
+    for tile in range(tl.cdiv(N, B)):
+        pure_vision = tl.load(Kinds + tile, tile * B < PROMPT, 0) == 2
+        if not pure_vision or (tile + 1) * B > PROMPT:
+            col = tile * B + lane
+            allowed = (col < N) & ~tl.load(Visual + col, col < PROMPT, 0)
+            if MASK_KIND != 0:
+                mask = tl.load(Mask + head * mh + col * mk, col < N, 0)
+                if MASK_KIND == 1:
+                    allowed &= mask
+                else:
+                    allowed &= mask > MASK_MIN
+            k = tl.load(K + col[:, None] * ks + dims[None, :], allowed[:, None], 0).to(tl.float32)
+            score = tl.sum(k * q[None, :], 1) * SCALE
+            if MASK_KIND == 2:
+                score += mask.to(tl.float32) * MASK_SCALE
+            score = tl.where(allowed, score, float("-inf"))
+            local_max = tl.max(score, 0)
+            text_max = tl.maximum(text_max, local_max)
+            text_tile_max = tl.where(slots == tile, local_max, text_tile_max)
+            if (local_max > float("-inf")) & (local_max - text_max >= LOG_LAMBDA):
+                if not REPLAY:
+                    use_history = (col < N - 1) & (score > float("-inf"))
+                    seen = tl.load(Seen + head * CAPACITY + col, use_history, 0)
+                    links = tl.load(Links + head * CAPACITY + col, use_history & seen, 0).to(tl.uint64)
+                    wanted |= tl.reduce(links, 0, _or)
+                    has_history |= tl.max(seen.to(tl.int32), 0) != 0
+                maximum, numerator, denominator = _fold(
+                    score, V, col, vs, dims, maximum, numerator, denominator, EXP2)
+
+    if REPLAY:
+        fallback = tl.load(RandomFallback + head)
+    else:
+        fallback = ~has_history
+    joint_max = tl.full((), float("-inf"), tl.float32)
+    current_links = tl.full((), 0, tl.uint64)
+    current_seen = tl.full((), False, tl.int1)
+    computed_bits = tl.full((), 0, tl.uint64)
+    computed_keys = tl.full((), 0, tl.int32)
+    computed_tiles = tl.full((), 0, tl.int32)
+    # Visual keys exist only in the prompt, and the fallback cutoff looks left.
+    for tile in range(PROMPT_TILES):
+        local_max = tl.max(tl.where(slots == tile, text_tile_max, float("-inf")), 0)
+        joint_max = tl.maximum(joint_max, local_max)
+        if tl.load(Kinds + tile) != 0:
+            col = tile * B + lane
+            bit = tl.full((), 1, tl.uint64) << tile
+            compute = tl.load(Visual + col, col < PROMPT, 0)
+            if MASK_KIND != 0:
+                mask = tl.load(Mask + head * mh + col * mk, col < N, 0)
+                if MASK_KIND == 1:
+                    compute &= mask
+                else:
+                    compute &= mask > MASK_MIN
+            has_visual = tl.max(compute.to(tl.int32), 0) != 0
+            current_seen |= has_visual
+            if AUDIT:
+                tl.store(Widths + head * PROMPT_TILES + tile, tl.sum(compute.to(tl.int32), 0))
+            if REPLAY:
+                compute &= tl.load(RandomKeys + head * PROMPT + col, col < PROMPT, 0)
+                execute = tl.max(compute.to(tl.int32), 0) != 0
+            else:
+                execute = has_visual & (fallback | ((wanted & bit) != 0))
+            if execute:
+                k = tl.load(K + col[:, None] * ks + dims[None, :], compute[:, None], 0).to(tl.float32)
+                score = tl.sum(k * q[None, :], 1) * SCALE
+                if MASK_KIND == 2:
+                    score += mask.to(tl.float32) * MASK_SCALE
+                score = tl.where(compute, score, float("-inf"))
+                if AUDIT:
+                    computed_bits |= bit
+                    computed_keys += tl.sum(compute.to(tl.int32), 0)
+                    computed_tiles += 1
+                local_max = tl.maximum(local_max, tl.max(score, 0))
+                joint_max = tl.maximum(joint_max, local_max)
+                # Linked tiles are always kept. Fallback heads use the joint BLASST cutoff.
+                if ~fallback | (local_max - joint_max >= LOG_LAMBDA):
+                    current_links |= tl.where(tl.max(score, 0) > float("-inf"), bit, 0)
+                    maximum, numerator, denominator = _fold(
+                        score, V, col, vs, dims, maximum, numerator, denominator, EXP2)
+    tl.store(Out + head * D + dims, numerator / tl.where(denominator > 0, denominator, 1.0))
+    tl.store(Links + head * CAPACITY + N - 1, current_links)
+    tl.store(Seen + head * CAPACITY + N - 1, current_seen)
+    if AUDIT:
+        tl.store(Audit + head * 4, computed_bits)
+        tl.store(Audit + head * 4 + 1, fallback)
+        tl.store(Audit + head * 4 + 2, computed_keys)
+        tl.store(Audit + head * 4 + 3, computed_tiles)
+
+
 _PIPELINE_CONFIGS = [triton.Config({}, num_warps=warps, num_stages=stages)
                      for warps in (4, 8) for stages in (1, 2, 3)]
 _prefill_tuned = triton.autotune(
@@ -300,6 +428,9 @@ _decode_text_tuned = triton.autotune(
 _decode_attend_tuned = triton.autotune(
     _PIPELINE_CONFIGS, key=["SCAN", "D", "GROUP", "MASK_KIND", "AUDIT", "REPLAY", "EXP2", "SPLITS"],
 )(_decode_attend)
+_decode_mega_tuned = triton.autotune(
+    _PIPELINE_CONFIGS, key=["CAPACITY", "D", "GROUP", "MASK_KIND", "AUDIT", "REPLAY", "EXP2"],
+)(_decode_mega)
 
 
 def _mask_arguments(mask, query, length):
@@ -320,7 +451,7 @@ class TritonGuidedAttention:
 
     def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
                  *, audit=False, prefill_replay=None, decode_replay=None,
-                 autotune=False, exp2=False, kv_splits=1):
+                 autotune=False, exp2=False, kv_splits=1, megakernel=False):
         self.visual = visual
         self.prompt = len(visual)
         self.max_length = self.prompt + decode_tokens - 1
@@ -335,7 +466,10 @@ class TritonGuidedAttention:
         self.lambdas = log(prefill_lambda), log(decode_lambda)
         if kv_splits not in (1, 2, 4, 8):
             raise ValueError("guided KV split count must be 1, 2, 4, or 8")
+        if megakernel and kv_splits > 1:
+            raise ValueError("the decode megakernel is one launch per layer and cannot use KV splits")
         self.kv_splits = kv_splits
+        self.megakernel = megakernel
         self.audit = audit
         self.prefill_replay = prefill_replay
         self.decode_replay = decode_replay
@@ -357,7 +491,8 @@ class TritonGuidedAttention:
         shape = (len(self.lengths), heads, self.capacity)
         self.links = torch.empty(shape, device=device, dtype=torch.int64).unbind(0)
         self.seen = torch.empty(shape, device=device, dtype=torch.bool).unbind(0)
-        self.scores = torch.empty((heads, self.capacity), device=device, dtype=torch.float32)
+        if not self.megakernel:
+            self.scores = torch.empty((heads, self.capacity), device=device, dtype=torch.float32)
         if self.kv_splits > 1 and self.max_length >= GUIDED_KV_SPLIT_MIN_TOKENS:
             self.partial = torch.empty((heads, self.kv_splits, query.shape[-1] + 2), device=device,
                                        dtype=torch.float32)
@@ -481,6 +616,20 @@ class TritonGuidedAttention:
             random_keys, random_fallback = (out, out) if self.decode_replay is None else self._random_decode_keys(
                 layer, step, mask, mask_min, mask_kind,
             )
+            if self.megakernel:
+                kernel = _decode_mega_tuned if self.autotune else _decode_mega
+                schedule = {} if self.autotune else {"num_warps": 8}
+                kernel[(heads,)](
+                    query, key, value, out, self.visual_gpu, self.kinds, self.links[layer], self.seen[layer],
+                    mask, random_keys, random_fallback, self.decode_audit[layer, step] if self.audit else out,
+                    self.widths[layer, step] if self.audit else out,
+                    n, self.prompt, query.stride(1), *key.stride()[1:3], *value.stride()[1:3], mh, mk,
+                    score_scale, self.lambdas[1], mask_min, self.score_scale,
+                    group, dim, self.capacity, mask_kind, TILE, self.audit, self.decode_replay is not None,
+                    triton.cdiv(self.prompt, TILE), self.exp2, **schedule,
+                )
+                self.lengths[layer] = n
+                return out
             splits = self.kv_splits if n >= GUIDED_KV_SPLIT_MIN_TOKENS else 1
             partial, metadata = (self.partial, self.partial_metadata) if splits > 1 else (out, out)
             audit = self.decode_audit[layer, step] if self.audit else out
