@@ -185,8 +185,9 @@ def _regrouped_reference(q, k, v, visual, dropped, log_lambda, scale):
 
 @pytest.mark.parametrize("mask_kind", ["none", "bool", "additive"])
 @pytest.mark.parametrize("exp2", [False, True])
+@pytest.mark.parametrize("prefetch", [False, True])
 @pytest.mark.parametrize("option", ["compact_prefill", "compact_megakernel"])
-def test_compact_prefill_regroups_rows_without_moving_positions(monkeypatch, mask_kind, exp2, option):
+def test_compact_prefill_regroups_rows_without_moving_positions(monkeypatch, mask_kind, exp2, option, prefetch):
     triton = pytest.importorskip("triton")
     interpreter = triton.knobs.runtime.interpret
     if not interpreter and not torch.cuda.is_available():
@@ -214,7 +215,8 @@ def test_compact_prefill_regroups_rows_without_moving_positions(monkeypatch, mas
 
     def run(prefill_lambda, compact, replay=drops):
         policy = kernels.TritonGuidedAttention(visual, 2, 2, prefill_lambda, .3, audit=True, exp2=exp2,
-                                               prefill_replay=replay, **{option: compact})
+                                               prefill_replay=replay, prefetch=prefetch and compact,
+                                               **{option: compact})
         for layer in range(2):
             out = policy(layer=layer, phase="prefill", query=q, key=k, value=v, attention_mask=mask, scaling=scale)
         return policy, out[0].float().cpu()
@@ -258,9 +260,11 @@ def test_compact_megakernel_matches_two_launch_compaction(n, drop_rate):
     drops = {0: [], 1: (visual & (torch.rand(n, generator=rng) < drop_rate)).nonzero().flatten().tolist()}
     q, k, v = (torch.randn((1, h, n, 64), generator=rng).to(device, dtype) for h in (4, 2, 2))
     results = []
-    for option in ("compact_prefill", "compact_megakernel"):
-        policy = kernels.TritonGuidedAttention(visual, 2, 2, .9, .3, audit=True, prefill_replay=drops, **{option: True})
+    for option, prefetch in (("compact_prefill", False), ("compact_megakernel", False), ("compact_megakernel", True)):
+        policy = kernels.TritonGuidedAttention(visual, 2, 2, .9, .3, audit=True, prefill_replay=drops,
+                                               prefetch=prefetch, **{option: True})
         for layer in range(2):
             out = policy(layer=layer, phase="prefill", query=q, key=k, value=v, attention_mask=None, scaling=.125)
         results.append((out, policy.links[1][:, :n], policy.seen[1][:, :n], policy.prefill_audit))
-    assert all(torch.equal(a, b) for a, b in zip(*results))
+    for other in results[1:]:
+        assert all(torch.equal(a, b) for a, b in zip(results[0], other))
