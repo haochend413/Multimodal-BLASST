@@ -47,11 +47,13 @@ The random arm is used for accuracy and sparsity. It is not timed.
 | POPE | `pope` | accuracy |
 | AI2D | `ai2d` | exact match (flexible extract) |
 | OCRBench | `ocrbench` | accuracy over the sampled questions |
-| VizWiz | `vizwiz_vqa_val` | exact match |
+| VizWiz-LF | none, uses `code/attention_study.py` | ROUGE-L F1 against the expert answer |
 
-VizWiz is the short-answer VQA task, not the long-form VizWiz-LF set.
-By default each task uses 100 random examples (seed 7). MME uses 50 complete
-question pairs, which is also 100 prompts.
+The first seven run through `code/run_image_benchmarks.py`. VizWiz-LF asks for
+long answers, up to 128 tokens, and has its own runner with the same kernels.
+
+By default each task uses 30 random examples (seed 7), 240 prompts in total.
+MME uses 15 complete question pairs, which is also 30 prompts.
 
 ### Measurements
 
@@ -86,6 +88,14 @@ python -m pip install \
 hf auth login    # MMBench and AI2D ask for a Hugging Face token
 ```
 
+VizWiz-LF needs a question file and its images. `run.sh` downloads them on first
+use. To do it ahead of time:
+
+```bash
+python code/prepare_vizwiz_lf_study.py --data-root "$HOME/vizwiz-lf" --download \
+  --output "$HOME/blasst-results/vizwiz-lf-600.json"
+```
+
 Check the environment:
 
 ```bash
@@ -110,15 +120,15 @@ python -m pytest -q code/test_triton_guided.py
 ## 4. Run
 
 ```bash
-bash version2_exp/run.sh smoke          # 4 POPE prompts, checks the whole pipeline
-bash version2_exp/run.sh full           # all eight benchmarks, 100 examples each
+bash version2_exp/run.sh smoke          # 4 prompts each from POPE and VizWiz-LF
+bash version2_exp/run.sh full           # all eight benchmarks, 30 examples each
 ```
 
 Other ways to run it:
 
 ```bash
 bash version2_exp/run.sh full MME POPE      # only some benchmarks
-LIMIT=25 bash version2_exp/run.sh full      # quicker; same samples as the earlier 25-example runs
+LIMIT=100 bash version2_exp/run.sh full     # larger sample
 LIMIT=all bash version2_exp/run.sh full     # complete splits, many GPU-hours
 ```
 
@@ -128,18 +138,18 @@ Keep the GPU free of other jobs, since they distort the timings.
 
 ## 5. Results
 
-Reports go to `~/blasst-results/version2_exp/full-n100/`: one JSON and one log
+Reports go to `~/blasst-results/version2_exp/full-n30/`: one JSON and one log
 per benchmark, plus `summary.md`. Set `RESULTS=/absolute/path` to change the
 parent folder. To rebuild the tables:
 
 ```bash
-python version2_exp/summarize.py ~/blasst-results/version2_exp/full-n100
+python version2_exp/summarize.py ~/blasst-results/version2_exp/full-n30
 ```
 
 ## 6. Reading the results
 
 - Compare speedups within this run. Absolute times drift between sessions.
-- With 100 examples, one answer is worth one point on most tasks, so small
+- With 30 examples, one answer is worth 3.3 points on most tasks, so small
   accuracy differences are noise.
 - Re-ordering packs gated rows together, so random gating should skip nearly as
   many prefill tiles as ours. Compare decode tiles and accuracy to judge the

@@ -194,9 +194,9 @@ def test_vizwiz_lf_modelopt_triton_timing_only_uses_seeded_manifest(tmp_path, mo
     assert len(visited) == 2
 
 
-@pytest.mark.parametrize("measure_latency", [False, True])
+@pytest.mark.parametrize("measure_latency,skip_torch", [(False, False), (True, False), (True, True)])
 def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_prefixes(tmp_path, monkeypatch,
-                                                                                     measure_latency):
+                                                                                     measure_latency, skip_torch):
     image = tmp_path / "image.jpg"
     image.touch()
     manifest, output = tmp_path / "manifest.json", tmp_path / "accuracy.json"
@@ -210,6 +210,7 @@ def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_p
         "--lambda", "0.9", "--decode-lambda", "0.9", "--output", str(output),
         "--vqa-shards", "1", "--vqa-shard-index", "0",
         *(["--latency-tokens", "16", "--latency-baseline", "torch"] if measure_latency else []),
+        *(["--skip-torch-guided"] if skip_torch else []),
     ])
     monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(__version__="test"))
     monkeypatch.setattr(attention_study.torch.cuda, "is_available", lambda: True)
@@ -246,13 +247,18 @@ def test_vizwiz_lf_triton_accuracy_uses_fused_budgets_and_only_compares_shared_p
 
     monkeypatch.setattr(attention_study, "collect", collect)
     attention_study.main()
-    assert visited == [("torch", False), ("torch", False), ("triton", False), ("triton", True)]
+    torch_guided = [] if skip_torch else [("torch", False)]
+    assert visited == [("torch", False), *torch_guided, ("triton", False), ("triton", True)]
     report = json.loads(output.read_text())
     assert report["guided_backend"] == "triton"
     guided = report["summary"]["combined_binary"]
-    assert guided["torch_decode_head_steps_compared"] == 1
-    assert guided["torch_decode_mask_mismatches"] == 0
-    assert guided["torch_exact_generated_token_matches"] == 0
+    assert ("combined_binary_torch" in report["summary"]) != skip_torch
+    if skip_torch:
+        assert "torch_decode_head_steps_compared" not in guided
+    else:
+        assert guided["torch_decode_head_steps_compared"] == 1
+        assert guided["torch_decode_mask_mismatches"] == 0
+        assert guided["torch_exact_generated_token_matches"] == 0
     assert guided["triton_prefill_qk_tile_bypass_pct"] == 25
     if measure_latency:
         assert report["latency_protocol"]["baseline"] == "torch"

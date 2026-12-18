@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
-ORDER = ("MME", "MMMU", "MMBench", "GQA", "POPE", "AI2D", "OCRBench", "VizWiz")
+ORDER = ("MME", "MMMU", "MMBench", "GQA", "POPE", "AI2D", "OCRBench", "VizWiz-LF")
 GIB = 2 ** 30
 
 
@@ -11,6 +11,26 @@ def median(values):
     """Match the runner's nearest-rank p50 instead of averaging the middle pair."""
     values = sorted(values)
     return values[(len(values) + 1) // 2 - 1]
+
+
+def vizwiz_lf(report):
+    """Put attention_study's per-question report into the image runner's layout."""
+    arms = {}
+    for arm, variant in (("baseline", "baseline"), ("guided", "combined_binary"), ("random", "combined_binary_random")):
+        results = [case["results"][variant] for case in report["cases"]]
+        counts = {}
+        for result in results:
+            for key, value in result.items():
+                if isinstance(value, int):
+                    counts[key] = counts.get(key, 0) + value
+        if arm != "baseline":
+            counts["gateable_rows"] = counts["visual_query_tokens_gateable"]
+            counts["dropped_rows"] = counts["visual_query_tokens"] - counts["visual_query_tokens_selected"]
+        arms[arm] = dict(counts=counts, score=sum(result["rouge_l"] for result in results) / len(results))
+    baseline = arms["baseline"]["score"]
+    for row in arms.values():
+        row["percent_of_baseline"] = 100 * row["score"] / baseline if baseline else None
+    return dict(arms=arms, latency_cases=[case["latency"] for case in report["cases"]])
 
 
 def table(title, header, rows, note):
@@ -83,7 +103,8 @@ def main():
     folder = parser.parse_args().results
     rows = {}
     for path in sorted(folder.glob("*.json")):
-        rows.update(json.loads(path.read_text())["benchmarks"])
+        report = json.loads(path.read_text())
+        rows.update(report["benchmarks"] if "benchmarks" in report else {"VizWiz-LF": vizwiz_lf(report)})
     names = sorted(rows, key=lambda name: (ORDER.index(name) if name in ORDER else len(ORDER), name))
     if not names:
         parser.error(f"no finished benchmarks in {folder}")
@@ -116,7 +137,7 @@ def main():
               [memory(name, cases[name]) for name in names] + [memory("Pooled", pooled)],
               "Largest value over prompts, from PyTorch's allocator. Total includes weights. Generation excludes them."),
         table("Accuracy", ("Task", "BLASST", "Ours", "Random", "Ours % of BLASST", "Random % of BLASST"), quality,
-              "Native task scores. MME is perception plus cognition. Random matches our visual row and key budgets."),
+              "Native task scores. MME is perception plus cognition. VizWiz-LF is ROUGE-L. Random matches our visual row and key budgets."),
     ]
     text = "\n".join(sections)
     print(text)

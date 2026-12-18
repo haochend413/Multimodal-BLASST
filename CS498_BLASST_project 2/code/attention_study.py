@@ -242,6 +242,8 @@ def _default_output(args, manifest_sha256):
         settings.pop("sample_seed")
     if args.guided_backend == "torch":
         settings.pop("guided_backend")
+    if not args.skip_torch_guided:
+        settings.pop("skip_torch_guided")
     if args.latency_tokens is None:
         settings.pop("latency_tokens")
         settings.pop("latency_baseline")
@@ -385,6 +387,8 @@ def main() -> None:
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="backend for combined accuracy or ModelOpt timing")
     add_guided_kernel_arguments(parser)
+    parser.add_argument("--skip-torch-guided", action="store_true",
+                        help="omit the PyTorch guided reference arm from the combined Triton study")
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
     parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
     parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
@@ -457,6 +461,8 @@ def main() -> None:
         parser.error("--combined-only requires --binary-mask-study")
     if args.guided_backend == "triton" and not args.combined_only:
         parser.error("--guided-backend triton requires --binary-mask-study --combined-only")
+    if args.skip_torch_guided and args.guided_backend != "triton":
+        parser.error("--skip-torch-guided requires --guided-backend triton")
     if guided_kernel_options(args) and args.guided_backend != "triton":
         parser.error("guided kernel tuning options require --guided-backend triton")
     if args.latency_tokens is not None and (
@@ -888,6 +894,7 @@ def _run_tv_vv_sweep(args, parser, samples):
     latency_tokens = getattr(args, "latency_tokens", None)
     fused_baseline = latency_tokens is not None and args.latency_baseline == "modelopt-triton"
     use_triton = getattr(args, "guided_backend", "torch") == "triton"
+    torch_reference = use_triton and not getattr(args, "skip_torch_guided", False)
     matched_random = getattr(args, "matched_random", False) or decode_key_match
     query_study = getattr(args, "prefill_visual_query_study", False)
     prefill_drop_rates = getattr(args, "prefill_vv_drop_sweep", None)
@@ -904,7 +911,7 @@ def _run_tv_vv_sweep(args, parser, samples):
     elif combined_only:
         variants = ([("modelopt_simulator", None), ("combined_binary", "combined")] if timing else
                     [("baseline", None), ("combined_binary", "combined"), ("combined_binary_random", "combined")])
-        if use_triton and not timing:
+        if torch_reference and not timing:
             variants.insert(1, ("combined_binary_torch", "combined"))
     elif mask_study:
         variants.extend((("prefill_binary", "prefill"), ("decode_binary", "decode"),
@@ -986,6 +993,8 @@ def _run_tv_vv_sweep(args, parser, samples):
                         combined_binary="Guided prefill and decode (Triton)",
                         combined_binary_random="Matched random prefill and decode (Triton)",
                     )
+                    if not torch_reference:
+                        report["variant_labels"].pop("combined_binary_torch")
         if matched_random:
             report["random_seed"] = args.random_seed
             if not combined_only:
@@ -1121,7 +1130,7 @@ def _run_tv_vv_sweep(args, parser, samples):
                 run.use_modelopt = name == "modelopt_simulator"
                 if use_triton and name in ("baseline", "combined_binary_torch"):
                     run.guided_backend = "torch"
-                run.compare_guided_backends = use_triton and not timing and name in ("combined_binary", "combined_binary_torch")
+                run.compare_guided_backends = torch_reference and not timing and name in ("combined_binary", "combined_binary_torch")
                 run.decode_budgets = None
                 if matched_random and not name.endswith("_random") and decode:
                     run.decode_budgets = DecodeBudgets()
