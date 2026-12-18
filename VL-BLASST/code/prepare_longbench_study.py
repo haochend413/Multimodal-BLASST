@@ -26,6 +26,12 @@ DATA_URL = f"https://huggingface.co/datasets/{DATASET}/resolve/{DATASET_REVISION
 CONFIG_URL = f"https://raw.githubusercontent.com/THUDM/LongBench/{CONFIG_REVISION}/LongBench/config"
 NO_CHAT_TASKS = {"trec", "triviaqa", "samsum", "lsht", "lcc", "repobench-p"}
 EXPECTED_V1_POPULATION = 4750
+# Published Qwen3-30B-A3B-Instruct-2507 calibration for LongBench V1.
+THRESHOLD_SCALE_FACTORS = {
+    0: (0.0, 0.0), 10: (18.76, 0.32), 20: (44.37, 0.86),
+    30: (104.97, 2.30), 40: (248.40, 6.17), 50: (587.18, 16.52),
+    60: (1390.63, 44.26), 70: (3293.04, 118.62), 80: (7799.91, 317.99),
+}
 
 
 def download(url: str, path: Path) -> Path:
@@ -141,7 +147,11 @@ def main():
             kv_cache_free_gpu_memory_fraction=0.8,
             effective_max_concurrent_requests=min(64, len(prepared)),
             streaming=True, warmup=0, temperature=0.0, do_sample=False,
-            target_sparsities=[i / 10 for i in range(9)],
+            target_sparsities=[percent / 100 for percent in THRESHOLD_SCALE_FACTORS],
+            threshold_scale_factors={
+                str(percent): dict(prefill=prefill, decode=decode)
+                for percent, (prefill, decode) in THRESHOLD_SCALE_FACTORS.items()
+            },
             prompt_template="official LongBench V1, with model chat wrapping except no-chat tasks",
             accuracy_output_limits="per-task official max_new_tokens; stop at EOS",
             timing_output_tokens=args.timing_output_tokens,
@@ -162,6 +172,17 @@ def main():
         partial = path.with_suffix(path.suffix + ".partial")
         partial.write_text(content, encoding="utf-8")
         partial.replace(path)
+    configs = output / "configs"
+    configs.mkdir(exist_ok=True)
+    for percent, (prefill, decode) in THRESHOLD_SCALE_FACTORS.items():
+        config = "kv_cache_config:\n  free_gpu_memory_fraction: 0.8\n"
+        if percent:
+            config += (
+                "sparse_attention_config:\n  algorithm: skip_softmax\n"
+                f"  threshold_scale_factor:\n    prefill: {prefill}\n    decode: {decode}\n"
+            )
+        name = f"blasst-{percent}.yaml" if percent else "dense.yaml"
+        (configs / name).write_text(config, encoding="utf-8")
     print(f"Prepared {len(prepared)}/{population} samples in {output}")
     print(f"Prompt tokens: min={min(lengths)}, mean={mean(lengths):.1f}, median={median(lengths):.1f}, max={max(lengths)}")
     print(f"Fixed timing output length: {args.timing_output_tokens} tokens per request")

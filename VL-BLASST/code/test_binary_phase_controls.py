@@ -602,6 +602,36 @@ def test_modelopt_triton_adapter_preserves_cache_layout_and_phase_thresholds(mon
         modelopt_triton_attention(.9, .3, dict(input_ids=ids, attention_mask=torch.zeros_like(ids)), 3)
 
 
+def test_modelopt_triton_calibrates_current_length_and_audits_separately(monkeypatch):
+    from binary_phase_controls import modelopt_triton_attention
+
+    calls = []
+
+    def attention(q, k, v, start, q_length, rows, **kwargs):
+        calls.append(kwargs)
+        if kwargs.get("measure_sparsity"):
+            q._sparsity_total = 20
+            q._sparsity_skipped = 7
+        return q
+
+    monkeypatch.setitem(sys.modules, "modelopt.torch.kernels.common.attention.triton_fa", Namespace(attention=attention))
+    ids = torch.arange(5).unsqueeze(0)
+    counters = {phase: dict(tiles=0, tiles_skipped=0, audited_calls=0, dense_calls=0)
+                for phase in ("prefill", "decode")}
+    hook = modelopt_triton_attention(0., 0., {"input_ids": ids}, 3,
+                                      threshold_scale_factors={"prefill": 10., "decode": 3.},
+                                      sparsity_counts=counters)
+    for phase, rows, keys, expected in (("prefill", 5, 5, 0.), ("decode", 1, 6, .5),
+                                         ("decode", 1, 7, 3. / 7)):
+        query = torch.zeros(1, 4, rows, 64)
+        key = torch.zeros(1, 2, keys, 64)
+        hook(phase=phase, query=query, key=key, value=key.clone(), attention_mask=None, scaling=.125)
+        assert calls[-1]["skip_softmax_threshold"] == expected
+        assert bool(calls[-1].get("measure_sparsity")) == (expected > 0)
+    assert counters["prefill"] == dict(tiles=0, tiles_skipped=0, audited_calls=0, dense_calls=1)
+    assert counters["decode"] == dict(tiles=40, tiles_skipped=14, audited_calls=2, dense_calls=0)
+
+
 def test_prefill_drop_sweep_pairs_each_rate_and_scores_baseline(monkeypatch, tmp_path, capsys):
     args = Namespace(
         answer_protocol=study.VQAV2, model="test", demo=False, lam=.1, decode_lambda=.1,

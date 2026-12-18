@@ -222,7 +222,8 @@ def modelopt_attention(prefill_lambda, decode_lambda, tile):
     return forward
 
 
-def modelopt_triton_attention(prefill_lambda, decode_lambda, inputs, tokens):
+def modelopt_triton_attention(prefill_lambda, decode_lambda, inputs, tokens, *,
+                              threshold_scale_factors=None, sparsity_counts=None):
     """Adapt batch-one Qwen QKV to ModelOpt's fused, causal Triton kernel."""
     from modelopt.torch.kernels.common.attention.triton_fa import attention
 
@@ -242,12 +243,27 @@ def modelopt_triton_attention(prefill_lambda, decode_lambda, inputs, tokens):
             raise ValueError("ModelOpt Triton timing requires full causal prefill and single-token cached decode")
         # The upstream kernel takes sequence/head strides directly, so QKV can stay in the HF cache layout.
         q, k, v = (tensor[0].transpose(0, 1) for tensor in (query, key, value))
+        threshold = decode_lambda if decode else prefill_lambda
+        if threshold_scale_factors is not None:
+            scale = threshold_scale_factors[phase]
+            # A relative softmax cutoff above one is outside the usual
+            # probability range. Short sequences use the dense path.
+            threshold = scale / keys if scale <= keys else 0.0
+        audit_options = {"measure_sparsity": True} if sparsity_counts is not None and threshold else {}
         result = attention(
             q, k, v, start, lengths[rows:rows + 1], rows,
             is_causal=not decode, softmax_scale=scaling,
             b_start_loc_k=start, b_seq_len_k=lengths[keys:keys + 1], max_input_len_k=keys,
-            skip_softmax_threshold=decode_lambda if decode else prefill_lambda,
+            skip_softmax_threshold=threshold, **audit_options,
         )
+        if sparsity_counts is not None:
+            counters = sparsity_counts[phase]
+            if audit_options:
+                counters["tiles"] += int(result._sparsity_total)
+                counters["tiles_skipped"] += int(result._sparsity_skipped)
+                counters["audited_calls"] += 1
+            else:
+                counters["dense_calls"] += 1
         return result.unsqueeze(0)
 
     return forward
