@@ -27,66 +27,98 @@ Online block-skipping attention methods such as BLASST exploit statistics alread
 \end{abstract}
 \section{Introduction}
 
-Attention dominates the cost of long-context transformer inference. Its
-computation grows quadratically with sequence length during prefill, and
-during decoding every generated token reads the keys and values of all
-previous tokens from memory. Block-sparse attention methods reduce this cost by skipping blocks
-that contribute little to the output, and their benefit depends on how cheaply
-these blocks can be identified.
+Attention is a major cost of long-context transformer inference. During
+prefill, the number of query--key interactions grows quadratically with
+sequence length. During autoregressive decoding, each new token attends to
+all preceding tokens, requiring repeated reads of the key--value (KV) cache.
+Block-sparse attention reduces these costs by skipping tiles of the
+attention matrix that contribute little to the output. To realize these
+savings, the kernel must identify tiles to skip cheaply and early enough
+to avoid their computation and memory traffic.
 
-Online block-skipping methods make this decision while attention is being
+Online block-skipping methods exploit information available as attention is
 computed. SpargeAttention~\citep{spargeattention} first predicts important
-blocks from a compressed attention map, and then applies a softmax-aware
-filter to the remaining blocks. BLASST~\citep{blasst} removes the prediction
-step. It compares the maximum score of each block with the running maximum
-maintained by online softmax, and skips the block if its contribution is
-negligible. The decision is almost free, but it comes late: the block's
-query--key product must be computed before its maximum is known. BLASST
-therefore saves the softmax update, the value load, and the
-probability--value product, but never the query--key product. During
-decoding, where attention is bound by memory bandwidth, every key is still
-read from the cache. Since keys account for half of the KV cache, at least
-half of the cache traffic remains at any sparsity level.
+tiles from a compressed attention map, then applies a softmax-aware filter.
+BLASST~\citep{blasst} eliminates the prediction pass by comparing each
+query row's maximum score within a tile with its running maximum in online
+softmax. If every row's tile maximum falls sufficiently below its running
+maximum, BLASST bypasses the softmax update and probability--value product
+for that tile. In decoding, it also avoids loading the corresponding
+values. However, the skip decision requires the
+query--key product ($QK^\top$) of the tile to have already been computed.
+Thus, even when most tiles can be skipped, BLASST still performs every
+query--key product. In memory-bound decoding, it also reads every key from
+the KV cache, leaving at least half of the key--value traffic when keys and
+values are the same size.
 
-This leaves a choice between paying for a separate prediction step and
-paying for every query--key product. We ask whether online block skipping
-can avoid both: \textbf{can the statistics it already computes identify later
-blocks to skip before their query--key products are computed?}
+We ask whether statistics already available in online softmax can guide
+skipping \emph{before} the query--key product, without paying for a separate
+prediction pass. Our insight is that where attention is structured into
+related regions, scores computed in one region can provide a signal about
+which interactions are worth computing in another.
 
-Our key observation is that these statistics are informative beyond the
-block that produced them. When attention has distinct regions that are
-related to each other, the outcome in a region that has already been
-computed can guide the computation of another. Vision-language models
-(VLMs) provide such a structure. Their inputs combine text with long
-sequences of visual tokens, and the two modalities behave differently under
-block skipping. In our measurements on Qwen2.5-VL-7B-Instruct, a single
-threshold that skips half of all blocks skips \(84\%\) of text-to-vision
-blocks but only \(31\%\) of text-to-text blocks
-(Section~\ref{sec:motivation}). Text attention is thus a small region that
-mostly has to be computed, while visual attention is a large region with
-many blocks to skip.
+Vision-language models (VLMs) provide a natural setting for this approach.
+The language decoder processes both text and visual tokens, partitioning
+its attention into text-to-text, text-to-vision, vision-to-text, and
+vision-to-vision interactions. These regions differ substantially in size
+and sparsity. In a preliminary study of Qwen2.5-VL-7B-Instruct, we profile
+dense prefill on five long videos with subtitles, each at approximately
+8K and 16K tokens (ten prompts).
+With a BLASST threshold chosen per prompt to mark half of its causal
+\(128\times128\) tiles as skippable, we find that text-to-vision attention
+would skip \(84\%\) of its tiles, compared with \(31\%\) for text-to-text
+and \(47\%\) for vision-to-vision attention. Vision-to-vision interactions account for
+\(72\%\) of all causal tiles in this workload, while text-to-text
+interactions account for only \(3\%\). This suggests two opportunities.
+During prefill, relatively selective text-to-vision attention can identify
+visual positions for which further visual self-attention may be useful.
+During decoding, the current query may need visual information that an
+attended text position previously drew on. Scoring the smaller set of text
+keys first can therefore help identify relevant visual keys through
+recorded text-to-vision attention.
 
-Based on this observation, we extend BLASST with two cross-modal gates that
-act before the query--key product:
+We extend BLASST with two cross-modal gates that reuse attention scores
+and their running maxima.
 \begin{itemize}
-    \item \textbf{Prefill.} Text-to-vision attention in one layer votes for
-    the visual positions that text attends to. In the next layer, visual
-    queries without a vote skip attention to visual keys. Votes are
-    recomputed at every layer, so a skipped position can become active again.
-    \item \textbf{Decode.} We score text keys first. The text positions that
-    the current query attends to then select visual key blocks through
-    associations recorded during prefill and earlier decoding steps. Only
-    the selected blocks are loaded and scored, and no KV entry is evicted.
+    \item \textbf{Prefill.} While computing text-to-vision attention in one
+    layer, we record a vote for a visual position if any text query in any
+    attention head gives it a score that passes a BLASST-style threshold.
+    The votes approximate each visual position's relevance to the text.
+    In the next layer, visual queries without a vote skip their attention
+    to visual keys, while remaining eligible to attend to text. If every
+    query in a tile is gated for visual attention, its query--key product
+    with an all-visual key tile can be bypassed entirely.
+    \item \textbf{Decode.} We first score the current query against text
+    keys and apply a BLASST-style threshold to the resulting text tiles.
+    Text positions in the retained tiles serve as a lookup into their
+    recorded visual attention history. The union of their associated
+    visual key tiles determines which visual keys to load and score. This
+    history is collected during prefill and updated at each decoding step.
+    When none of the retained text positions has visual history, we fall
+    back to scoring all visible visual keys.
 \end{itemize}
 
+Both gates use approximate relevance signals. We retain every token and KV
+entry and re-evaluate the gates at each layer or decoding step, allowing a
+visual position skipped earlier to participate again when the attention
+pattern changes. The gates require no additional training or separate
+attention prediction pass.
+
 We implement both gates in Triton and evaluate them on
-Qwen2.5-VL-7B-Instruct against BLASST and a random selector with a matched
-budget. During decoding, our method avoids loading \(40.75\%\) of visual key
-tiles, compared with \(24.96\%\) for random selection, and reduces median
-time per output token by \(1.06\times\)--\(1.09\times\) across seven
-benchmarks relative to a fused BLASST kernel. These savings come at an
-accuracy cost: our method retains \(88.6\%\) of BLASST's score on average,
-compared with \(87.3\%\) for random selection.
+Qwen2.5-VL-7B-Instruct against BLASST and a random selector with matched
+visual-row and visual-key budgets. Our method bypasses \(8.27\%\) of all
+causal prefill tiles and avoids loading \(40.75\%\) of visual key tiles
+in decoding, compared with \(5.94\%\) and \(24.96\%\) for random
+selection. Concentrating the selected interactions into fewer tiles
+reduces the actual computation and key loads. We measure a median
+per-output-token speedup of \(1.06\times\)--\(1.09\times\) across seven
+benchmarks relative to fused BLASST on an NVIDIA GH200. These savings
+come with an accuracy trade-off. Averaged over eight image-question tasks
+(excluding OCRBench because its baseline score is near zero), our method
+retains \(88.6\%\) of BLASST's score, compared with \(87.3\%\) for
+matched random selection. On 200 long-form VizWiz prompts
+at a separate operating point, guided selection achieves a ROUGE-L score
+of \(17.27\), compared with \(16.56\) for random and \(18.53\) for BLASST.
 
 \section{Related Work}
 \label{sec:related_work}
@@ -157,21 +189,6 @@ query during prefill and retrieves query-relevant tokens for decoding.
 VisionPulse~\citep{visionpulse} adjusts the number of visual tokens retained
 at each step using visual attention mass, and VAPOR~\citep{vapor} caches
 visual attention outputs and refreshes them when needed.
-
-% \section{Motivation}
-% \label{sec:motivation}
-
-% BLASST bases its decision on the maximum score of a block, which is only
-% available after the block's QK product. This introuces a fixed overhead for all tokens, even the ones that will be discarded. We thus look for a signal that (1) can guide pre-attention pruning to reduce computation overhead and (2) does not add significant overhead itself. The difference in token importance between vision and text region in multimodal workloads provides the base for our cross-region guidance for token pruning. 
-
-
-
-% \paragraph{Skipping without discarding.}
-% A signal from another layer or an earlier step is an approximation, and a
-% block skipped now may matter later. We therefore skip computation rather
-% than remove tokens. Unlike pruning methods that drop visual tokens from all
-% subsequent layers~\citep{fastv,sparsevlm}, our gates are re-evaluated at
-% every layer and decoding step, and all KV entries stay in the cache.
 
 \section{Methodology}
 

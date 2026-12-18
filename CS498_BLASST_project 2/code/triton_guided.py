@@ -110,6 +110,128 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, Mask, Au
 
 
 @triton.jit
+def _row_order(Visual, Previous, Order, N, SCAN: tl.constexpr):
+    """List active rows, then gated visual rows, each in prompt order."""
+    row = tl.arange(0, SCAN)
+    valid = row < N
+    gated = tl.load(Visual + row, valid, 0) & (tl.load(Previous + row, valid, 0) == 0)
+    active = (valid & ~gated).to(tl.int32)
+    through = tl.cumsum(active, 0)
+    rank = tl.where(active != 0, through - 1, tl.sum(active, 0) + row - through)
+    tl.store(Order + rank, row, valid)
+
+
+@triton.jit
+def _prefill_step(scores, V, vs, col, col_valid, dims, maximum, numerator, denominator,
+                  LOG_LAMBDA, EXP2: tl.constexpr):
+    """Apply the BLASST test to one scored tile and fold kept values into the softmax."""
+    local_max = tl.max(scores, 1)
+    updated_max = tl.maximum(maximum, local_max)
+    safe_max = tl.where(updated_max == float("-inf"), 0.0, updated_max)
+    keep = (local_max > float("-inf")) & (local_max - safe_max >= LOG_LAMBDA)
+    if tl.max(keep.to(tl.int32), 0) != 0:
+        p = _exp(scores - safe_max[:, None], EXP2)
+        alpha = _exp(maximum - safe_max, EXP2)
+        v = tl.load(V + col[:, None] * vs + dims[None, :], col_valid[:, None], 0)
+        numerator = tl.dot(p.to(v.dtype), v, numerator * alpha[:, None])
+        denominator = denominator * alpha + tl.sum(p, 1)
+    return updated_max, safe_max, numerator, denominator
+
+
+@triton.jit
+def _prefill_compact(Q, K, V, Out, Visual, Kinds, Order, TextKeys, Previous, Votes, Links, Seen, Mask, Audit,
+                     N, TEXT, qh, qs, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN,
+                     MASK_SCALE: tl.constexpr, HEADS: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
+                     CAPACITY: tl.constexpr, MASK_KIND: tl.constexpr, B: tl.constexpr, AUDIT: tl.constexpr,
+                     REPLAY: tl.constexpr, EXP2: tl.constexpr):
+    """Run prefill on query tiles regrouped by the gate. All masks use original positions."""
+    head = tl.program_id(0)
+    q_tile = tl.program_id(1)
+    K += (head // GROUP) * kh
+    V += (head // GROUP) * vh
+    Mask += head * mh
+    lane = tl.arange(0, B)
+    dims = tl.arange(0, D)
+    valid = q_tile * B + lane < N
+    row = tl.load(Order + q_tile * B + lane, valid, 0)
+    q = tl.load(Q + head * qh + row[:, None] * qs + dims[None, :], valid[:, None], 0)
+    q_visual = tl.load(Visual + row, valid, 0)
+    q_text = valid & ~q_visual
+    has_text = tl.max(q_text.to(tl.int32), 0) != 0
+    dropped = q_visual & (tl.load(Previous + row, valid, 0) == 0)
+    last = tl.max(tl.where(valid, row, 0), 0)
+    last_active = tl.max(tl.where(valid & ~dropped, row, -1), 0)
+    maximum = tl.full((B,), float("-inf"), tl.float32)
+    denominator = tl.full((B,), 0, tl.float32)
+    numerator = tl.full((B, D), 0, tl.float32)
+    history = tl.full((B,), 0, tl.uint64)
+    seen = tl.full((B,), False, tl.int1)
+    computed = tl.full((), 0, tl.int32)
+
+    if last_active >= 0:
+        # Key tiles keep their prompt order, so votes and packed links are unchanged.
+        for tile in range(last // B + 1):
+            kind = tl.load(Kinds + tile)
+            if (kind != 2) | (tile * B <= last_active):
+                col = tile * B + lane
+                k_visual = tl.load(Visual + col, col < N, 0)
+                allowed = valid[:, None] & (col[None, :] < N) & (col[None, :] <= row[:, None])
+                allowed &= ~(dropped[:, None] & k_visual[None, :])
+                k = tl.load(K + dims[:, None] + col[None, :] * ks, col[None, :] < N, 0)
+                scores = tl.dot(q, k) * SCALE
+                if MASK_KIND != 0:
+                    mask = tl.load(Mask + row[:, None] * mq + col[None, :] * mk,
+                                   valid[:, None] & (col[None, :] < N), 0)
+                    if MASK_KIND == 1:
+                        allowed &= mask
+                    else:
+                        allowed &= mask > MASK_MIN
+                        scores += mask.to(tl.float32) * MASK_SCALE
+                scores = tl.where(allowed, scores, float("-inf"))
+                maximum, safe_max, numerator, denominator = _prefill_step(
+                    scores, V, vs, col, col < N, dims, maximum, numerator, denominator, LOG_LAMBDA, EXP2)
+                if has_text & (kind != 0):
+                    text_to_visual = q_text[:, None] & k_visual[None, :] & (scores > float("-inf"))
+                    retains_key = text_to_visual & (scores - safe_max[:, None] >= LOG_LAMBDA)
+                    if not REPLAY:
+                        key_vote = tl.max(retains_key.to(tl.int32), 0)
+                        tl.atomic_or(Votes + col, 1, (col < N) & (key_vote != 0), sem="relaxed")
+                    history |= tl.where(tl.max(retains_key.to(tl.int32), 1) != 0,
+                                        tl.full((), 1, tl.uint64) << tile, 0)
+                    seen |= tl.max(text_to_visual.to(tl.int32), 1) != 0
+                if AUDIT:
+                    computed += 1
+    else:
+        # Every row is gated, so only the packed list of text keys is needed.
+        for tile in range(tl.cdiv(TEXT, B)):
+            if tl.load(TextKeys + tile * B) <= last:
+                present = tile * B + lane < TEXT
+                col = tl.load(TextKeys + tile * B + lane, present, 0)
+                allowed = valid[:, None] & present[None, :] & (col[None, :] <= row[:, None])
+                k = tl.load(K + dims[:, None] + col[None, :] * ks, present[None, :], 0)
+                scores = tl.dot(q, k) * SCALE
+                if MASK_KIND != 0:
+                    mask = tl.load(Mask + row[:, None] * mq + col[None, :] * mk,
+                                   valid[:, None] & present[None, :], 0)
+                    if MASK_KIND == 1:
+                        allowed &= mask
+                    else:
+                        allowed &= mask > MASK_MIN
+                        scores += mask.to(tl.float32) * MASK_SCALE
+                scores = tl.where(allowed, scores, float("-inf"))
+                maximum, safe_max, numerator, denominator = _prefill_step(
+                    scores, V, vs, col, present, dims, maximum, numerator, denominator, LOG_LAMBDA, EXP2)
+                if AUDIT:
+                    computed += 1
+    result = numerator / tl.where(denominator > 0, denominator, 1.0)[:, None]
+    tl.store(Out + (row[:, None] * HEADS + head) * D + dims[None, :], result, valid[:, None])
+    tl.store(Links + head * CAPACITY + row, history, valid)
+    tl.store(Seen + head * CAPACITY + row, seen, valid)
+    if AUDIT:
+        tl.store(Audit + head * tl.num_programs(1) + q_tile, computed)
+
+
+@triton.jit
 def _decode_text(Q, K, Scores, Visual, Kinds, Mask, N, PROMPT, qh, kh, ks, mh, mk,
                  SCALE, MASK_MIN, MASK_SCALE: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr, CAPACITY: tl.constexpr,
                  MASK_KIND: tl.constexpr, B: tl.constexpr):
@@ -421,6 +543,10 @@ _prefill_tuned = triton.autotune(
     _PIPELINE_CONFIGS, key=["CAPACITY", "D", "GROUP", "FIRST", "MASK_KIND", "AUDIT", "REPLAY", "EXP2"],
     reset_to_zero=["Votes"],
 )(_prefill)
+_prefill_compact_tuned = triton.autotune(
+    _PIPELINE_CONFIGS, key=["CAPACITY", "D", "GROUP", "MASK_KIND", "AUDIT", "REPLAY", "EXP2"],
+    reset_to_zero=["Votes"],
+)(_prefill_compact)
 _decode_text_tuned = triton.autotune(
     [triton.Config({}, num_warps=warps) for warps in (2, 4, 8)],
     key=["CAPACITY", "D", "GROUP", "MASK_KIND", "MASK_SCALE"],
@@ -451,7 +577,8 @@ class TritonGuidedAttention:
 
     def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
                  *, audit=False, prefill_replay=None, decode_replay=None,
-                 autotune=False, exp2=False, kv_splits=1, megakernel=False):
+                 autotune=False, exp2=False, kv_splits=1, megakernel=False,
+                 compact_prefill=False):
         self.visual = visual
         self.prompt = len(visual)
         self.max_length = self.prompt + decode_tokens - 1
@@ -470,6 +597,7 @@ class TritonGuidedAttention:
             raise ValueError("the decode megakernel is one launch per layer and cannot use KV splits")
         self.kv_splits = kv_splits
         self.megakernel = megakernel
+        self.compact_prefill = compact_prefill
         self.audit = audit
         self.prefill_replay = prefill_replay
         self.decode_replay = decode_replay
@@ -481,6 +609,11 @@ class TritonGuidedAttention:
         counts = padded.sum(1)
         sizes = (self.prompt - torch.arange(len(counts)) * TILE).clamp(max=TILE)
         self.kinds = ((counts > 0).int() + (counts == sizes).int()).to(device)
+        if self.compact_prefill:
+            text_keys = (~self.visual).nonzero().flatten().int()
+            self.text_count = len(text_keys)
+            self.text_keys = text_keys.to(device)
+            self.row_order = torch.empty(self.prompt, device=device, dtype=torch.int32)
         heads = query.shape[1]
         self.votes = torch.zeros((len(self.lengths) + 1, self.prompt), device=device, dtype=torch.int32).unbind(0)
         if self.prefill_replay is not None:
@@ -539,6 +672,12 @@ class TritonGuidedAttention:
                           for layer, row in enumerate(voted, start=1)})
         ranks = {position: rank for rank, position in enumerate(positions, start=1)}
         _, heads, tiles = self.prefill_audit.shape
+        causal_tiles = tiles * (tiles + 1) // 2 * len(self.lengths) * heads
+        tiles_bypassed = int(self.prefill_audit.sum())
+        if self.compact_prefill:
+            # Layer zero counts bypassed tiles. Regrouped layers count computed ones.
+            first = int(self.prefill_audit[0].sum())
+            tiles_bypassed = first + causal_tiles // len(self.lengths) * (len(self.lengths) - 1) - (tiles_bypassed - first)
         vv_pairs = len(positions) * (len(positions) + 1) // 2
         prefill = dict(
             visual_query_tokens=len(positions) * len(self.lengths),
@@ -546,8 +685,8 @@ class TritonGuidedAttention:
             visual_query_tokens_selected=len(positions) * len(self.lengths) - sum(map(len, drops.values())),
             vv_pairs=vv_pairs * len(self.lengths),
             vv_pairs_bypassed=sum(ranks[position] for rows in drops.values() for position in rows),
-            triton_prefill_qk_tiles=tiles * (tiles + 1) // 2 * len(self.lengths) * heads,
-            triton_prefill_qk_tiles_bypassed=int(self.prefill_audit.sum()),
+            triton_prefill_qk_tiles=causal_tiles,
+            triton_prefill_qk_tiles_bypassed=tiles_bypassed,
         )
         steps = self.lengths[0] - self.prompt
         observed = self.decode_audit[:, :steps].cpu()
@@ -599,6 +738,21 @@ class TritonGuidedAttention:
             if layer == 0:
                 self._initialize(query)
             previous = self.replay_votes[layer] if self.prefill_replay is not None else self.votes[layer]
+            if self.compact_prefill and layer:
+                _row_order[(1,)](self.visual_gpu, previous, self.row_order, n,
+                                 triton.next_power_of_2(max(TILE, n)), num_warps=8)
+                kernel = _prefill_compact_tuned if self.autotune else _prefill_compact
+                schedule = {} if self.autotune else {"num_warps": 8}
+                kernel[(heads, triton.cdiv(n, TILE))](
+                    query, key, value, out, self.visual_gpu, self.kinds, self.row_order, self.text_keys,
+                    previous, self.votes[layer + 1], self.links[layer], self.seen[layer], mask,
+                    self.prefill_audit[layer] if self.audit else out, n, self.text_count,
+                    *query.stride()[1:3], *key.stride()[1:3], *value.stride()[1:3], mh, mq, mk,
+                    score_scale, self.lambdas[0], mask_min, self.score_scale, heads, group, dim, self.capacity,
+                    mask_kind, TILE, self.audit, self.prefill_replay is not None, self.exp2, **schedule,
+                )
+                self.lengths[layer] = n
+                return out
             kernel = _prefill_tuned if self.autotune else _prefill
             schedule = {} if self.autotune else {"num_warps": 8}
             kernel[(heads, triton.cdiv(n, TILE))](

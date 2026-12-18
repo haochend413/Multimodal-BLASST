@@ -283,6 +283,8 @@ def _default_output(args, manifest_sha256):
             parts.append(f"kvsplit{options['kv_splits']}")
         if options.get("megakernel"):
             parts.append("megakernel")
+        if options.get("compact_prefill"):
+            parts.append("compact")
         if args.latency_tokens is not None:
             parts.extend((f"timed{args.latency_tokens}", args.latency_baseline))
         if args.latency_only:

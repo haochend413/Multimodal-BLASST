@@ -33,11 +33,13 @@ def add_guided_kernel_arguments(parser):
                         help=f"KV splits for decode at {GUIDED_KV_SPLIT_MIN_TOKENS}+ cached positions (default: 1)")
     decode.add_argument("--guided-megakernel", action="store_true", default=SUPPRESS,
                         help="run each guided decode layer in one Triton launch")
+    parser.add_argument("--guided-compact-prefill", action="store_true", default=SUPPRESS,
+                        help="pack gated visual rows together and score them against text keys only")
 
 
 def guided_kernel_options(args):
     settings = vars(args)
-    return {key: settings[f"guided_{key}"] for key in ("autotune", "exp2", "kv_splits", "megakernel")
+    return {key: settings[f"guided_{key}"] for key in ("autotune", "exp2", "kv_splits", "megakernel", "compact_prefill")
             if f"guided_{key}" in settings}
 
 

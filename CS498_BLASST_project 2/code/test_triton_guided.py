@@ -157,3 +157,84 @@ def test_decode_megakernel_matches_multi_kernel_decode(seed):
     counts = arms[1].audit_result()["decode_visual_links"]
     assert 0 < counts["decode_visual_keys_bypassed"] < counts["decode_visual_keys"]
     assert 0 < counts["decode_link_fallback_heads"] < counts["decode_head_steps"]
+
+
+def _regrouped_reference(q, k, v, visual, dropped, log_lambda, scale):
+    """Run BLASST in PyTorch on query rows grouped as active, then gated."""
+    n, heads = len(visual), q.shape[1]
+    rows = torch.cat(((~dropped).nonzero().flatten(), dropped.nonzero().flatten()))
+    out, computed = torch.zeros(n, heads, q.shape[-1]), 0
+    repeat = heads // k.shape[1]
+    q, k, v = q[0].float(), k[0].float().repeat_interleave(repeat, 0), v[0].float().repeat_interleave(repeat, 0)
+    for group in rows.split(128):
+        keys = (~visual).nonzero().flatten() if dropped[group].all() else torch.arange(n)
+        scores = q[:, group] @ k[:, keys].transpose(1, 2) * scale
+        hidden = (keys > group[:, None]) | (dropped[group, None] & visual[keys])
+        scores = scores.masked_fill(hidden, -torch.inf)
+        running = torch.full(scores.shape[:2], -torch.inf)
+        for start in range(0, len(keys), 128):
+            tile = scores[..., start:start + 128]
+            computed += heads * int((~hidden[:, start:start + 128]).any())
+            local = tile.amax(-1)
+            running = torch.maximum(running, local)
+            keep = (local.isfinite() & (local - running >= log_lambda)).any(1)
+            tile.masked_fill_(~keep[:, None, None], -torch.inf)
+        out[group] = (scores.softmax(-1).nan_to_num() @ v[:, keys]).transpose(0, 1)
+    return out, computed
+
+
+@pytest.mark.parametrize("mask_kind", ["none", "bool", "additive"])
+@pytest.mark.parametrize("exp2", [False, True])
+def test_compact_prefill_regroups_rows_without_moving_positions(mask_kind, exp2):
+    triton = pytest.importorskip("triton")
+    interpreter = triton.knobs.runtime.interpret
+    if not interpreter and not torch.cuda.is_available():
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+    import triton_guided as kernels
+
+    device, dtype = ("cpu", torch.float16) if interpreter else ("cuda", torch.bfloat16)
+    rng = torch.Generator().manual_seed(3)
+    n, heads, dim, scale = 900, 4, 64, 64 ** -.5
+    visual = torch.zeros(n, dtype=torch.bool)
+    visual[20:500] = visual[530:860] = True
+    positions = visual.nonzero().flatten()
+    drops = {0: [], 1: positions[torch.randperm(len(positions), generator=rng)[:740]].tolist()}
+    dropped = torch.zeros(n, dtype=torch.bool)
+    dropped[drops[1]] = True
+    q, k, v = (torch.randn((1, h, n, dim), generator=rng).to(device, dtype) for h in (heads, 2, 2))
+    mask = None
+    if mask_kind != "none":
+        mask = torch.ones((1, 1, n, n), dtype=torch.bool, device=device).tril()
+        mask[..., 150] = mask[..., 510] = False
+        if mask_kind == "additive":
+            mask = torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, torch.finfo(dtype).min)
+
+    def run(prefill_lambda, compact, replay=drops):
+        policy = kernels.TritonGuidedAttention(visual, 2, 2, prefill_lambda, .3, audit=True, exp2=exp2,
+                                               prefill_replay=replay, compact_prefill=compact)
+        for layer in range(2):
+            out = policy(layer=layer, phase="prefill", query=q, key=k, value=v, attention_mask=mask, scaling=scale)
+        return policy, out[0].float().cpu()
+
+    # With a cutoff too low to skip anything, grouping cannot change attention.
+    original, expected = run(1e-30, False)
+    compact, actual = run(1e-30, True)
+    torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
+    assert torch.equal(compact.seen[1][:, :n], original.seen[1][:, :n])
+    assert torch.equal(compact.links[1][:, :n], original.links[1][:, :n])
+
+    # Votes and links depend on individual rows, including under real skipping.
+    original, _ = run(.9, False, None)
+    compact, _ = run(.9, True, None)
+    assert torch.equal(compact.votes[2], original.votes[2])
+    assert torch.equal(compact.links[1][:, :n], original.links[1][:, :n])
+
+    compact, actual = run(.9, True)
+    original, _ = run(.9, False)
+    if mask is None:
+        expected, computed = _regrouped_reference(q.cpu(), k.cpu(), v.cpu(), visual, dropped, math.log(.9), scale)
+        torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
+        assert int(compact.prefill_audit[1].sum()) == computed
+    bypassed = [policy.prefill_audit[1].sum() for policy in (original, compact)]
+    causal = 8 * 9 // 2 * heads
+    assert causal - bypassed[1] > bypassed[0]
