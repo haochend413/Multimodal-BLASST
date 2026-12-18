@@ -277,6 +277,10 @@ def timed_generation(model, inputs, tokens):
         calls += 1
 
     hook = model.register_forward_pre_hook(before_forward)
+    memory_before = 0
+    if input_ids.is_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+        memory_before = torch.cuda.memory_allocated(device)
     try:
         torch.cuda.synchronize(device)
         start = perf_counter()
@@ -288,8 +292,12 @@ def timed_generation(model, inputs, tokens):
         hook.remove()
     if first_token is None or generated.shape[-1] - input_ids.shape[-1] != tokens:
         raise ValueError("Latency run requires fixed-length autoregressive generation of at least two tokens")
-    return generated, dict(first_token_seconds=first_token - start, decode_seconds=end - first_token,
-                           generation_seconds=end - start)
+    timing = dict(first_token_seconds=first_token - start, decode_seconds=end - first_token,
+                  generation_seconds=end - start)
+    if input_ids.is_cuda:
+        peak = torch.cuda.max_memory_allocated(device)
+        timing.update(peak_memory_bytes=peak, generation_memory_bytes=peak - memory_before)
+    return generated, timing
 
 
 def latency_summary(cases, variants):
@@ -304,6 +312,9 @@ def latency_summary(cases, variants):
             values.sort()
             for percentile in (50, 95):
                 result[f"{field}_p{percentile}"] = values[ceil(len(values) * percentile / 100) - 1]
+        if all("peak_memory_bytes" in row for row in rows):
+            result["peak_memory_bytes_max"] = max(row["peak_memory_bytes"] for row in rows)
+            result["generation_memory_bytes_max"] = max(row["generation_memory_bytes"] for row in rows)
         tokens = sum(row["generated_tokens"] for row in rows)
         result["generated_tokens_per_second"] = tokens / sum(row["generation_seconds"] for row in rows)
         result["decode_tokens_per_second"] = (tokens - len(rows)) / sum(row["decode_seconds"] for row in rows)

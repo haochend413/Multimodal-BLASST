@@ -490,6 +490,8 @@ def main():
     parser.add_argument("--guided-backend", choices=("torch", "triton"), default="torch",
                         help="use Triton for both combined guided and matched random arms")
     add_guided_kernel_arguments(parser)
+    parser.add_argument("--skip-torch-guided", action="store_true",
+                        help="omit the PyTorch guided reference arm from a Triton comparison")
     parser.add_argument("--latency-tokens", type=int, help="also time baseline and guided with this fixed output length")
     parser.add_argument("--latency-only", action="store_true", help="run only the paired timing pass")
     parser.add_argument("--latency-baseline", choices=("modelopt", "modelopt-triton", "torch"), default="modelopt",
@@ -506,6 +508,8 @@ def main():
     use_triton = args.guided_backend == "triton"
     if use_triton and not combined:
         parser.error("--guided-backend triton requires --comparison combined")
+    if args.skip_torch_guided and not use_triton:
+        parser.error("--skip-torch-guided requires --guided-backend triton")
     if guided_kernel_options(args) and not use_triton:
         parser.error("guided kernel tuning options require --guided-backend triton")
     if args.latency_tokens is not None and (not use_triton or args.latency_tokens < 2):
@@ -603,6 +607,8 @@ def main():
         settings.pop("latency_baseline")
     if not args.latency_only:
         settings.pop("latency_only")
+    if not args.skip_torch_guided:
+        settings.pop("skip_torch_guided")
     if args.comparison == "post-blasst-tiles":
         settings["tile_size"] = args.tile_size
     settings["random_control"] = {
@@ -621,6 +627,8 @@ def main():
                       arm_backends={"baseline": "torch", "guided_torch": "torch", "guided": "triton", "random": "triton"})
         if args.latency_tokens is not None and args.latency_baseline == "modelopt-triton":
             result["arm_backends"]["baseline"] = "modelopt-triton"
+        if args.skip_torch_guided:
+            result["arm_backends"].pop("guided_torch")
     if args.latency_only:
         settings.pop("random_control")
         result["arm_backends"] = {"baseline": args.latency_baseline, "guided": "triton"}
@@ -657,6 +665,8 @@ def main():
         results = {}
         reference_masks = {}
         arms = ("baseline", "guided_torch", "guided", "random") if use_triton else ("baseline", "guided", "random")
+        if args.skip_torch_guided:
+            arms = tuple(arm for arm in arms if arm != "guided_torch")
         for arm in arms:
             print(f"Evaluating {name} / {arm}", flush=True)
             side_output = output.parent / f"{output.stem}-details" / name / arm
