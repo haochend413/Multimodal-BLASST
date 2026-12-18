@@ -361,6 +361,39 @@ an append-only KV cache. The report records the installed ModelOpt version.
 | VizWiz | `vizwiz_vqa_val`, standard short-answer validation score |
 | OCRBench | `ocrbench`, native OCRBench score |
 
+##### Long-context image benchmarks
+
+MMLongBench and MileBench work with the same runner once their samples are
+prepared. They are not part of the default nine.
+
+```bash
+python code/prepare_mmlongbench_study.py --download
+python code/prepare_milebench_study.py --download
+python code/profile_guided_attention.py --variant fused --unprofiled \
+  MMLongBench MileBench --comparison combined --guided-backend triton \
+  --prefill-lambda 0.9 --decode-lambda 0.1 --prefill-tile-vote-fraction 0.25 \
+  --latency-only --latency-tokens 16 --latency-baseline modelopt-triton --limit 100 \
+  --output "$HOME/blasst-results/long-vlm-fused-e2e.json"
+```
+
+Data goes to `~/blasst-data/mmlongbench` and `~/blasst-data/milebench`. With a
+different `--data-root`, keep those two folder names and pass their parent to the
+runner as `--prepared-root`. Use `--parts 4` for a 2.5 GB MileBench trial.
+
+- MMLongBench covers visual RAG and in-context image classification by default,
+  from the nominal 8K files. `--categories vrag icl docqa` adds document QA
+  (14 GB more). Needle, haystack and summarization tasks are not included.
+- MileBench covers every task in the selected archive parts.
+- The guided kernel holds 8,192 prompt and decode positions. The scripts measure
+  real Qwen2.5-VL lengths and exclude longer prompts for both arms. Report the
+  `subtasks` counts in `manifest.json` with any result, because this is a subset
+  of each benchmark.
+- Samples alternate between subtasks, so `--limit` keeps them balanced.
+- Scores average the subtask means. `Answer:` and `label:` end the user message
+  instead of starting the assistant's reply, MileBench generation stops at 128
+  tokens instead of 512, and its ROUGE-L uses this project's scorer. Scores are
+  therefore not directly comparable with the published tables.
+
 Each selected benchmark runs standard BLASST, frequency-guided V→V
 gating, and random V→V gating on the same zero-shot prompts. For each prompt
 and layer, the random control samples the same number of dropped rows as

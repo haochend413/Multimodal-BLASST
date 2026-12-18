@@ -23,6 +23,10 @@ from binary_phase_controls import (
     modelopt_triton_attention, paired_guided_latency, print_guided_latency, random_prefill_gate,
 )
 from decode_visual_links import DECODE_HISTORY_COUNTS, DECODE_LINK_COUNTS, DecodeVisualLinks
+from long_vlm_tasks import (
+    DEFAULT_ROOT, MAX_PIXELS, MIN_PIXELS, PREPARED_BENCHMARKS, keep_first, lmms_task_config, load_manifest,
+    sample_summary,
+)
 from post_blasst_tiles import PostBLASSTTiles
 from tile_calibration import write_json
 from tv_guided_vv import TVGuidedVV
@@ -509,7 +513,8 @@ def evaluate_arm(model, args, arm, task, side_output, simple_evaluate, task_mana
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmarks", nargs="*", metavar="BENCHMARK",
-                        help="default: all nine benchmarks, or the seven any-vote benchmarks for decode-only")
+                        help="default: all nine benchmarks, or the seven any-vote benchmarks for decode-only. "
+                             "MMLongBench and MileBench also work after running their prepare scripts")
     parser.add_argument("--model", default="Qwen/Qwen2.5-VL-7B-Instruct")
     parser.add_argument("--drop-percent", type=float, help="fixed visual drop percentage (default: 85)")
     parser.add_argument("--start-layer", type=int, help="first gated prefill layer (combined: 1, otherwise: 8)")
@@ -534,6 +539,8 @@ def main():
     parser.add_argument("--limit", type=int, help="pilot size per task; MME requires full question pairs")
     parser.add_argument("--sample-seed", type=int, help="randomly sample --limit examples per task without replacement")
     parser.add_argument("--mme-pairs", type=int, help="sample this many complete MME pairs instead of --limit rows")
+    parser.add_argument("--prepared-root", type=Path, default=DEFAULT_ROOT,
+                        help="folder with the prepared mmlongbench/ and milebench/ data (default: ~/blasst-data)")
     parser.add_argument("--output", type=Path, help="JSON summary path (default: derived from settings in ~/blasst-results)")
     args = parser.parse_args()
     decode_only = args.comparison == "decode-only"
@@ -556,8 +563,16 @@ def main():
         args.limit = 1000
     defaults = ANY_VOTE_BENCHMARKS if decode_only else BENCHMARKS
     benchmarks = list(dict.fromkeys(args.benchmarks or defaults))
-    if unknown := set(benchmarks) - BENCHMARKS.keys():
-        parser.error(f"unknown benchmark(s): {', '.join(sorted(unknown))}. Choose from {', '.join(BENCHMARKS)}")
+    available = {**BENCHMARKS, **PREPARED_BENCHMARKS}
+    if unknown := set(benchmarks) - available.keys():
+        parser.error(f"unknown benchmark(s): {', '.join(sorted(unknown))}. Choose from {', '.join(available)}")
+    try:
+        manifests = {name: load_manifest(name, args.prepared_root)[1]
+                     for name in benchmarks if name in PREPARED_BENCHMARKS}
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if any((args.latency_tokens or 0) > manifest["max_new_tokens"] for manifest in manifests.values()):
+        parser.error("--latency-tokens exceeds the length reserved by the prepare script's --max-new-tokens")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     if args.sample_seed is not None and args.limit is None:
@@ -619,7 +634,7 @@ def main():
 
     model = BenchmarkModel(
         pretrained=args.model, device_map="cuda", batch_size=1, attn_implementation="sdpa",
-        min_pixels=4 * 28 * 28, max_pixels=1280 * 28 * 28, interleave_visuals=True,
+        min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS, interleave_visuals=True,
     )
     if model.world_size != 1:
         parser.error("run this benchmark driver on one GPU in one process")
@@ -631,7 +646,9 @@ def main():
         raise RuntimeError("Transformers did not activate BLASST for the language model")
 
     settings = {key: value for key, value in vars(args).items()
-                if key not in ("output", "benchmarks", "comparison", "tile_size")}
+                if key not in ("output", "benchmarks", "comparison", "tile_size", "prepared_root")}
+    if manifests:
+        settings["prepared_samples"] = {name: manifest["samples_sha256"] for name, manifest in manifests.items()}
     if args.sample_seed is None:
         settings.pop("sample_seed")
     if args.mme_pairs is None:
@@ -676,13 +693,16 @@ def main():
     output = args.output or Path.home() / "blasst-results" / f"image-benchmarks-{fingerprint}.json"
     print(f"Output: {output}", flush=True)
     for name in benchmarks:
-        task, *primary_metrics = BENCHMARKS[name]
+        task, *primary_metrics = available[name]
         manager = TaskManager(model_name="qwen2_5_vl")
         prepared_task = None
         sample_info = {}
         if args.sample_seed is not None:
             _enable_reentrant_filelocks()
-            task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
+            if name in manifests:
+                task_config = lmms_task_config(name, args.prepared_root)
+            else:
+                task_config = {"task": task, "doc_to_visual": mmmu_visuals} if task == "mmmu_val" else task
             limit = 2 * args.mme_pairs if task == "mme" and args.mme_pairs is not None else args.limit
             prepared_task, indices, population = sampled_task(task, task_config, manager, limit, args.sample_seed)
             sample_info = dict(sample_indices=indices, population=population)
@@ -690,6 +710,11 @@ def main():
                 sample_info["sampling_unit"] = "complete question pairs with at least one pair per category"
             elif task == "mmbench_en_dev_static":
                 sample_info["sampling_unit"] = "original questions with one option ordering each"
+        elif name in manifests:
+            _enable_reentrant_filelocks()
+            prepared_task = keep_first(load_task(task, lmms_task_config(name, args.prepared_root), manager), args.limit)
+        if name in manifests:
+            sample_info.update(sample_summary(prepared_task, manifests[name]))
         if args.latency_only:
             print(f"Timing {name}", flush=True)
             row = evaluate_arm(model, args, "baseline", task, output.parent / f"{output.stem}-details" / name,

@@ -1,0 +1,66 @@
+% Two visual positions per tile, ordered 0 then 1.
+\documentclass[border=1pt]{standalone}
+\usepackage{times,tikz}
+\begin{document}
+\begin{tikzpicture}[x=1pt,y=-1pt,every node/.style={inner sep=0pt,font=\fontsize{9}{10}\selectfont,text=ink},
+  fine/.style={draw=ink!23,line width=.25pt},rule/.style={draw=ink!55,line width=.42pt},
+  arrow/.style={draw=ink!75,->,>=stealth,line width=.6pt}]
+\definecolor{ink}{HTML}{283339}
+\definecolor{sage}{HTML}{D9E9DD}
+\definecolor{mist}{HTML}{E9EDF1}
+\definecolor{pine}{HTML}{335D4D}
+\path[use as bounding box] (0,0) rectangle (396,106);
+% Score each pair of earlier text keys. Brackets link the test to both rows.
+\node at (91,5) {\itshape Text tiles and their visual history};
+\node at (316,5) {\itshape Visual KV cache at step $t$};
+\node at (14,19) {$r_j$};
+\node at (44,19) {Test};
+\foreach \n/\word in {0/What,1/color,2/is,3/your,4/car,5/?}
+  \node[anchor=east] at (92,29+10*\n) {\word};
+\foreach \n/\v/\decision in {0/1.00/keep,1/0.12/skip,2/0.80/keep}{
+  \draw[rule] (62,25+20*\n) -- ++(-3,0) -- ++(0,18) -- ++(3,0);
+  \node at (14,34+20*\n) {\v};
+  \node at (44,34+20*\n) {\itshape \decision};
+}
+% The two shaded-out text rows do not contribute to the OR.
+\fill[mist] (97,44) rectangle (187,64);
+\foreach \col/\row in {0/0,0/1,1/1,0/4,3/4,0/5}
+  \fill[sage] (97+18*\col,24+10*\row) rectangle ++(18,10);
+\foreach \r/\bits in {0/{1,0,0,0,0},1/{1,1,0,0,0},2/{1,0,0,0,0},3/{1,0,1,0,0},4/{1,0,0,1,0},5/{1,0,0,0,0}}{
+  \foreach \b [count=\c from 0] in \bits{
+    \ifnum\b=1 \def\fg{ink}\else \def\fg{ink!50}\fi
+    \node[text=\fg] at (106+18*\c,29+10*\r) {\b};
+  }
+}
+\foreach \i in {0,...,3} \draw[rule] (97,24+20*\i) -- ++(90,0);
+\node[anchor=east] at (92,98) {OR of kept rows};
+\foreach \b [count=\i from 0] in {1,1,0,1,0}{
+  \ifnum\b=1 \fill[sage] (97+18*\i,91) rectangle ++(18,14);\fi
+  \node at (106+18*\i,98) {\b};
+}
+\draw[rule] (97,91) -- ++(90,0);
+\draw[arrow] (190,98) .. controls (219,98) and (199,19) .. (231,19);
+% Only A, B and D are loaded. Kept text and selected visual scores
+% share one normalization. All five visual tiles stay in the cache.
+\foreach \i/\name/\bit in {0/A/1,1/B/1,2/C/0,3/D/1,4/E/0}{
+  \node at (106+18*\i,19) {\name};
+  \node at (251+32*\i,19) {\bit};
+  \ifnum\bit=1
+    \fill[sage] (235+32*\i,26) rectangle ++(32,18);
+    \draw[arrow] (251+32*\i,45) -- ++(0,15);
+  \else
+    \fill[mist] (235+32*\i,26) rectangle ++(32,18);
+    \node[text=ink!75] at (251+32*\i,52) {\itshape skip};
+  \fi
+  \node at (251+32*\i,35) {\name};
+}
+\foreach \i in {1,...,4} \draw[fine] (235+32*\i,26) -- ++(0,18);
+\draw[rule] (235,26) rectangle (395,44);
+\draw[rule] (239,61) -- (239,63) -- (355,63) -- (355,61);
+\node at (297,71) {Visual scores};
+\node at (365,71) {Kept text scores};
+\draw[arrow] (297,78) -- (297,81) -- (332,81) -- (332,89);
+\draw[ink!75,line width=.6pt] (365,78) -- (365,81) -- (332,81);
+\node at (332,97) {\itshape Joint online softmax};
+\end{tikzpicture}
+\end{document}
