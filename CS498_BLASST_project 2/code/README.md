@@ -1208,6 +1208,9 @@ standard attention, and online skips equal offline skips from margins) and `test
 
 ## Environment
 
+> These steps and `env.sh` are for the mid-semester study only. For the version 2
+> experiments, follow step 2 of the [main README](../README.md).
+
 ```bash
 conda deactivate 2>/dev/null
 module reset                                   # not 'module purge': that breaks the PyTorch module

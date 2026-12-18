@@ -1,137 +1,197 @@
-% Prefill and decode in one figure, linked by the visual history H.
-% Two visual positions per tile, ordered 1 then 2. Same example as prefill.tex and decode.tex.
+% Compile with pdflatex, or use the paper's existing
+% \includestandalone[width=\linewidth]{prefill_decode}
+% Suggested caption (the diagram uses two positions per tile).
+% Text-to-vision votes guide both gates. At prefill, a vote from any head
+% makes a visual query eligible at the next layer. Regrouping puts eligible
+% queries first, so fully gated tiles skip all visual keys. Each layer and
+% head also records the voted tiles per text row in H. At decode, the query
+% "is" skips the text tile "is your", the only link to C. It loads A, B and
+% D and records the contributing tiles in H(t). All tiles remain cached.
+%
+% Main document packages: graphicx, standalone, tikz, times.
+% All picture definitions live in the body for standalone's source mode.
 \documentclass[border=1pt]{standalone}
 \usepackage{times,tikz}
 \begin{document}
-\begin{tikzpicture}[x=1pt,y=-1pt,every node/.style={inner sep=0pt,font=\fontsize{8.5}{9.5}\selectfont,text=ink},
-  fine/.style={draw=black!18,line width=.25pt},rule/.style={draw=black!60,line width=.45pt},
-  small/.style={font=\fontsize{7}{8}\selectfont},band/.style={anchor=west,font=\fontsize{10}{11}\bfseries\selectfont},
-  gate/.style={draw=green,->,>=stealth,line width=1.1pt},history/.style={draw=blue,->,>=stealth,line width=1.1pt}]
+\begin{tikzpicture}[x=1pt,y=-1pt,
+  every node/.style={inner sep=0pt,font=\rmfamily\fontsize{8.5}{9.5}\selectfont,text=ink},
+  fine/.style={draw=black!18,line width=.25pt},
+  rule/.style={draw=black!60,line width=.45pt},
+  small/.style={font=\rmfamily\fontsize{7}{8}\selectfont},
+  band/.style={anchor=west,font=\rmfamily\fontsize{10}{11}\bfseries\selectfont},
+  head/.style={font=\rmfamily\fontsize{8.5}{9.5}\itshape\selectfont},
+  gate/.style={draw=green,->,>=stealth,line width=1.1pt},
+  history/.style={draw=blue,->,>=stealth,line width=1.1pt}]
 \definecolor{ink}{HTML}{1F2933}
-\definecolor{green}{HTML}{1FA64A}   % votes, kept rows, loaded tiles
-\definecolor{mint}{HTML}{B9F0C5}
-\definecolor{blue}{HTML}{1C7ED6}    % visual history
-\definecolor{sky}{HTML}{CFE8FF}
-\definecolor{skip}{HTML}{ECEEF0}    % skipped work
+\definecolor{green}{HTML}{087A35}
+\definecolor{mint}{HTML}{9DDDB0}
+\definecolor{blue}{HTML}{155BA6}
+\definecolor{sky}{HTML}{AFCFEE}
+\definecolor{skip}{HTML}{DDE1E5}
 \path[use as bounding box] (0,0) rectangle (396,221);
 
-% ---- Prefill: text-to-vision decisions of one layer ----
+% Two positions per tile. In each vote pair the first index is a
+% visual position, the second a prompt text position (both zero-based).
+\def\VLvotes{0/0,1/1,2/1,0/2,1/3,4/3,0/4,6/4,1/5}
+\def\VLletters{A,B,C,D,E}
+\def\VLprompt{What,color,is,your,car,?}
+% Position indices 0..9 correspond to A1, A2, B1, B2, ..., E1, E2.
+% Tile indices 0..4 correspond to A, B, C, D, E.
+\def\VLused{0,1,3} % All candidates contribute in this example.
+\def\VLsetrow#1{%
+  \colorlet{wordVL}{ink}\colorlet{dotVL}{blue}%
+  \ifnum#1>1\relax\ifnum#1<4\relax
+    \colorlet{wordVL}{black!55}\colorlet{dotVL}{black!45}%
+  \fi\fi}
+% --------------------------------------------------------------------
+% PREFILL. Votes at individual visual positions and a stable partition.
 \node[band] at (0,5) {Prefill};
-\node at (135,5) {\itshape Text-to-vision votes, layer $\ell$};
-\foreach \i/\name in {0/A,1/B,2/C,3/D,4/E} \node at (91+22*\i,16) {\name};
-\node[anchor=east] at (75,27) {OR of votes};
-\foreach \b [count=\i from 0] in {1,1,1,0,1,0,1,0,0,0}{
-  \ifnum\b=1 \fill[mint] (80+11*\i,22) rectangle ++(11,10);\fi
-  \node at (85.5+11*\i,27) {\b};
-}
-\draw[rule] (80,22) rectangle ++(110,10);
-\foreach \i/\word in {0/What,1/color,2/is,3/your,4/car,5/?}
-  \node[anchor=east] at (75,41.5+9*\i) {\word};
-\foreach \x/\y in {0/0,1/1,2/1,0/2,1/3,4/3,0/4,6/4,1/5}{
-  \fill[mint] (80+11*\x,37+9*\y) rectangle ++(11,9);
-  \fill[green] (85.5+11*\x,41.5+9*\y) circle (2pt);
-}
-\foreach \i in {1,...,5} \draw[fine] (80,37+9*\i) -- ++(110,0);
-\foreach \i in {0,...,4} \draw[fine] (91+22*\i,37) -- ++(0,54);
-\foreach \i in {1,...,4} \draw[rule] (80+22*\i,37) -- ++(0,54);
-\draw[rule] (80,37) rectangle ++(110,54);
+\node[head] at (98,5) {Text-to-vision votes, layer {\fontsize{8}{9}\selectfont$\ell$}};
+\node[head] at (218,5) {Regroup queries};
+\node[head] at (321,5) {Visual attention, layer {\fontsize{8}{9}\selectfont$\ell+1$}};
 
-% ---- Votes choose the visual rows of the next layer ----
-\node at (300,5) {\itshape Regrouped visual rows, layer $\ell+1$};
-\draw[gate] (192,27) -- (222,27);
-\node[small,text=green] at (206,20.5) {next};
-\node[small,text=green] at (206,33.5) {layer};
-\foreach \i/\name in {0/A,1/B,2/C,3/D,4/E} \node at (263+18*\i,16) {\name};
-\foreach \name/\b [count=\i from 0] in {A_1/1,A_2/1,B_1/1,C_1/1,D_1/1,B_2/0,C_2/0,D_2/0,E_1/0,E_2/0}{
-  \ifnum\b=1 \fill[mint] (225,22+7*\i) rectangle ++(12,7);\fi
-  \node[small] at (231,25.5+7*\i) {\b};
-  \node[small] at (245.5,25.5+7*\i) {$\mathrm{\name}$};
-}
-\begin{scope}[shift={(254,22)}]
-  \foreach \r/\w in {0/1,1/2,2/3,3/5,4/7} \fill[mint] (0,7*\r) rectangle (9*\w,7*\r+7);
-  \fill[skip] (0,35) rectangle (36,42);
-  \foreach \c in {0,...,3} \draw[black!55,line width=.5pt] (9*\c+3,40) -- ++(3,-3);
-  \foreach \y/\n in {42/3,56/4}
-    \foreach \i in {0,...,\n}{
-      \fill[skip] (18*\i,\y) rectangle ++(18,14);
-      \draw[black!55,line width=.6pt] (18*\i+6,\y+4) -- ++(6,6) (18*\i+6,\y+10) -- ++(6,-6);
-    }
-  \foreach \i in {0,...,4} \draw[fine] (9+18*\i,0) -- ++(0,42);
-  \foreach \i in {0,1,2} \draw[fine] (0,7+14*\i) -- ++(90,0);
-  \foreach \i in {0,...,5}{\draw[rule] (18*\i,0) -- ++(0,70); \draw[rule] (0,14*\i) -- ++(90,0);}
-\end{scope}
-\foreach \a/\b/\desc in {23/49/score,51/63/mixed,65/91/skip}{
-  \draw[rule] (347,\a) -- (350,\a) -- (350,\b) -- (347,\b);
-  \node[anchor=west] at (354,{(\a+\b)/2}) {\desc};
-}
-
-% ---- The same votes, per text row and tile, become the history ----
-\draw[history] (135,93) -- (135,109);
-\node[anchor=west,text=blue] at (140,101) {record the voted tiles of each text row};
-\draw[black!30,densely dashed,line width=.5pt] (0,101) -- (128,101) (294,101) -- (396,101);
-
-% ---- Decode: kept text tiles look up their rows of H ----
-\node[band] at (0,109) {Decode};
-\node[anchor=west] at (196,116) {\itshape history $H$};
-\node[small] at (11,120.5) {$r_j$};
-\node[small] at (35,120.5) {test};
-\foreach \i/\name in {0/A,1/B,2/C,3/D,4/E} \node at (91+22*\i,116) {\name};
-\foreach \y/\h/\v/\decision in {122/18/1.00/keep,140/18/0.12/skip,158/18/0.80/keep,176/9/0.45/keep}{
-  \node at (11,{\y+\h/2}) {\v};
-  \node at (35,{\y+\h/2}) {\itshape\decision};
-  \draw[rule] (51,\y+1) -- ++(-3,0) -- ++(0,\h-2) -- ++(3,0);
-}
-\fill[skip] (80,140) rectangle ++(110,18);
-\foreach \word/\bits [count=\r from 0] in {What/{1,0,0,0,0},color/{1,1,0,0,0},is/{1,0,0,0,0},your/{1,0,1,0,0},
-                                          car/{1,0,0,1,0},?/{1,0,0,0,0},It/{1,0,0,1,0}}{
-  \node[anchor=east] at (75,126.5+9*\r) {\word};
-  \foreach \b [count=\c from 0] in \bits{
-    \ifnum\b=1
-      \ifnum\r=2\else\ifnum\r=3\else \fill[sky] (80+22*\c,122+9*\r) rectangle ++(22,9);\fi\fi
-      \node at (91+22*\c,126.5+9*\r) {1};
-    \else \node[text=black!40] at (91+22*\c,126.5+9*\r) {0};\fi
+\begin{scope}[shift={(40,28)},x=11pt,y=-10pt]
+  \foreach \letter [count=\j from 0] in \VLletters
+    \node at (2*\j+1,-.7) {\letter};
+  \foreach \word [count=\i from 0] in \VLprompt
+    \node[anchor=east] at (-.35,\i+.5) {\word};
+  \foreach \k/\i in \VLvotes {
+    \fill[mint] (\k,\i) rectangle ++(1,1);
+    \fill[green] (\k+.5,\i+.5) circle[radius=2pt];
   }
+  \foreach \i in {1,...,5} \draw[fine] (0,\i)--(10,\i);
+  \foreach \k in {1,3,...,9} \draw[fine] (\k,0)--(\k,6);
+  \foreach \k in {2,4,6,8} \draw[rule] (\k,0)--(\k,6);
+  \draw[rule] (0,0) rectangle (10,6);
+\end{scope}
+\draw[gate] (153,58)--(184,58);
+\node[small,text=green,align=center] at (168.5,48) {any\\vote};
+% Source row / destination row / token / active flag.
+\def\VLrows{0/0/A_1/1,1/1/A_2/1,2/2/B_1/1,3/5/B_2/0,4/3/C_1/1,%
+             5/6/C_2/0,6/4/D_1/1,7/7/D_2/0,8/8/E_1/0,9/9/E_2/0}
+\begin{scope}[shift={(0,22)},x=1pt,y=-8pt]
+  % Draw active paths last so they pass over the muted paths.
+  \foreach \pass in {0,1}{
+    \foreach \src/\dst/\tokenvl/\onvl in \VLrows {
+      \ifnum\pass=\onvl
+        \ifnum\onvl=1
+          \colorlet{bgVL}{mint}\colorlet{fgVL}{ink}
+          \colorlet{pathVL}{green}
+        \else
+          \colorlet{bgVL}{skip}\colorlet{fgVL}{black!65}
+          \colorlet{pathVL}{black!35}
+        \fi
+        \draw[draw=pathVL,line width=1.05pt,
+              preaction={draw=white,line width=2.4pt}]
+          (203,\src+.5) .. controls (222,\src+.5) and (222,\dst+.5)
+                        .. (241,\dst+.5);
+        \foreach \xx/\yy in {187/\src,241/\dst}{
+          \fill[bgVL] (\xx,\yy+.035) rectangle ++(16,.93);
+          \node[small,text=fgVL] at (\xx+8,\yy+.5) {$\mathrm{\tokenvl}$};
+        }
+      \fi
+    }
+  }
+  % Causal reach uses original positions, even after regrouping.
+  \begin{scope}[shift={(261,0)},x=10pt]
+    \foreach \letter [count=\j from 0] in \VLletters
+      \node at (2*\j+1,-.75) {\letter};
+    \foreach \i/\len in {0/1,1/2,2/3,3/5,4/7}
+      \fill[mint] (0,\i) rectangle (\len,\i+1);
+    % Only the gated half of the boundary tile is masked.
+    \fill[skip] (0,5) rectangle (4,6);
+    \foreach \k in {0,...,3}
+      \draw[black!55,line width=.5pt] (\k+.33,5.72)--(\k+.67,5.28);
+    % Fully gated tiles skip visual QK. White cells are causally masked.
+    \foreach \i/\last in {6/3,8/4}{
+      \fill[skip] (0,\i) rectangle (2*\last+2,\i+2);
+      \foreach \j in {0,...,\last}{
+        \draw[black!55,line width=.6pt]
+          (2*\j+.72,\i+.67)--(2*\j+1.28,\i+1.33)
+          (2*\j+.72,\i+1.33)--(2*\j+1.28,\i+.67);
+      }
+    }
+    \foreach \i in {1,3,5} \draw[fine] (0,\i)--(10,\i);
+    \foreach \k in {1,3,...,9} \draw[fine] (\k,0)--(\k,6);
+    \foreach \k in {2,4,...,8} \draw[rule] (\k,0)--(\k,10);
+    \foreach \i in {2,4,...,8} \draw[rule] (0,\i)--(10,\i);
+    \draw[rule] (0,0) rectangle (10,10);
+  \end{scope}
+  \foreach \a/\b/\lab in {0/4/score,4/6/mixed,6/10/skip}{
+    \draw[rule] (364,\a+.125)--(367,\a+.125)--(367,\b-.125)--(364,\b-.125);
+    \node[anchor=west] at (371,{(\a+\b)/2}) {\lab};
+  }
+\end{scope}
+% DECODE. Record the tile IDs for each text row, layer and head.
+\draw[black!30,densely dashed,line width=.5pt] (0,109)--(88,109) (151,109)--(396,109);
+\draw[history] (95,91)--(95,121);
+\node[anchor=west,text=blue] at (100,109) {save tile IDs};
+\node[band] at (0,120) {Decode};
+\node[head,text=blue,anchor=west] at (100,120) {History {\fontsize{8}{9}\selectfont$H$}};
+\node[head] at (199,120) {Union of kept rows};
+\node[head] at (331,120) {Visual KV cache, step {\fontsize{8}{9}\selectfont$t$}};
+% Query t ("is") keeps [What color], [car ?] and [It].
+\begin{scope}[shift={(40,138)},x=22pt,y=-9pt]
+  \foreach \letter [count=\j from 0] in \VLletters
+    \node at (\j+.5,-.72) {\letter};
+  \foreach \word [count=\i from 0] in {What,color,is,your,car,?,It}{
+    \VLsetrow{\i}
+    \node[anchor=east,text=wordVL] at (-.15,\i+.5) {\word};
+  }
+  \fill[skip] (0,2) rectangle (5,4);
+  \foreach \k/\i in \VLvotes {
+    \pgfmathtruncatemacro{\tilevl}{int(\k/2)}
+    \VLsetrow{\i}
+    \ifnum\i=2\relax\else\ifnum\i=3\relax\else
+      \fill[sky] (\tilevl,\i) rectangle ++(1,1);
+    \fi\fi
+    \fill[dotVL] (\tilevl+.5,\i+.5) circle[radius=2pt];
+  }
+  % Previously generated word "It" used A and D.
+  \foreach \j in {0,3}{
+    \fill[sky] (\j,6) rectangle ++(1,1);
+    \fill[blue] (\j+.5,6.5) circle[radius=2pt];
+  }
+  \foreach \j in {1,...,4} \draw[fine] (\j,0)--(\j,7);
+  \foreach \i in {1,3,5} \draw[fine] (0,\i)--(5,\i);
+  \foreach \i in {2,4,6} \draw[rule] (0,\i)--(5,\i);
+  \draw[rule] (0,0) rectangle (5,7);
+  % New history row for this example, assuming A, B and D contribute.
+  \foreach \j in \VLused {
+    \fill[sky] (\j,7.55) rectangle ++(1,1);
+    \fill[blue] (\j+.5,8.05) circle[radius=2pt];
+  }
+  \foreach \j in {1,...,4} \draw[fine] (\j,7.55)--(\j,8.55);
+  \draw[blue,densely dashed,line width=.7pt] (0,7.55) rectangle (5,8.55);
+  \node[anchor=east,text=blue] at (-.15,8.05) {{\fontsize{8}{9}\selectfont$H(t)$}};
+\end{scope}
+% Tile-level text test. Only retained paths enter the union.
+\foreach \ya/\yb/\status in {138/156/keep,156/174/skip,174/192/keep,192/201/keep}{
+  \draw[rule] (153,\ya+1)--(156,\ya+1)--(156,\yb-1)--(153,\yb-1);
+  \node[head,anchor=west] at (160,{(\ya+\yb)/2}) {\status};
 }
-\foreach \i in {1,...,4} \draw[fine] (80+22*\i,122) -- ++(0,63);
-\foreach \y in {140,158,176} \draw[rule] (80,\y) -- ++(110,0);
-\draw[rule] (80,122) rectangle ++(110,63);
-\node[anchor=west,small] at (194,149) {\parbox{34pt}{\raggedright prompt\\text}};
-\node[anchor=west,small] at (194,180.5) {generated};
-\node[anchor=east] at (75,194) {OR of kept rows};
-\foreach \b [count=\i from 0] in {1,1,0,1,0}{
-  \ifnum\b=1 \fill[mint] (80+22*\i,189) rectangle ++(22,10);\fi
-  \node at (91+22*\i,194) {\b};
+\foreach \yy/\endx/\endy in {147/210.8/157,183/207.6/165,196.5/210.8/173}
+  \draw[gate] (179,\yy) .. controls (195,\yy) and (196,\endy) .. (\endx,\endy);
+\filldraw[draw=green,fill=mint,line width=.7pt] (220,165) circle[radius=11pt];
+\node[font=\fontsize{10}{11}\selectfont] at (220,165) {$\bigcup$};
+\draw[gate] (231,165) -- (247,165) |- (265,147);
+% All five KV tiles remain cached. Load only the selected ones.
+\fill[skip] (267,138) rectangle (395,156);
+\foreach \j in \VLused {
+  \pgfmathsetmacro{\cx}{279.8+25.6*\j}
+  \fill[mint] (\cx-12.8,138) rectangle ++(25.6,18);
+  \draw[gate,line width=.8pt] (\cx,157)--(\cx,173);
 }
-\draw[rule] (80,189) rectangle ++(110,10);
-
-% ---- Only the selected visual tiles are loaded ----
-\node at (311,116) {\itshape Visual KV cache, step $t$};
-\draw[gate] (192,194) -- (236,194) -- (236,136) -- (253,136);
-\foreach \i/\name/\bit in {0/A/1,1/B/1,2/C/0,3/D/1,4/E/0}{
-  \ifnum\bit=1
-    \fill[mint] (256+22*\i,128) rectangle ++(22,16);
-    \draw[gate,line width=.8pt] (267+22*\i,145) -- ++(0,12);
-  \else
-    \fill[skip] (256+22*\i,128) rectangle ++(22,16);
-    \node[small] at (267+22*\i,151) {\itshape skip};
-  \fi
-  \node at (267+22*\i,136) {\name};
-}
-\foreach \i in {1,...,4} \draw[fine] (256+22*\i,128) -- ++(0,16);
-\draw[rule] (256,128) rectangle ++(110,16);
-\node[draw=black!60,line width=.45pt,rounded corners=2pt,minimum width=110pt,minimum height=22pt,align=center]
-  at (311,169) {Joint online softmax\\[-1pt]with kept text scores};
-\draw[rule,->,>=stealth] (367,169) -- (381,169);
-\node[small,anchor=west] at (383,169) {out};
-
-% ---- Feedback: the tiles used at step t become a new row of H ----
-\draw[history] (311,181) -- (311,212) -- (193,212);
-\node[text=blue] at (252,206) {append to $H$ for later steps};
-\node[anchor=east] at (75,212) {query $t$: is};
-\foreach \b [count=\i from 0] in {1,1,0,1,0}{
-  \ifnum\b=1 \fill[sky] (80+22*\i,207) rectangle ++(22,10);\node at (91+22*\i,212) {1};
-  \else \node[text=black!40] at (91+22*\i,212) {0};\fi
-}
-\draw[blue,densely dashed,line width=.7pt] (80,207) rectangle ++(110,10);
+\foreach \j in {2,4}
+  \node[small] at (279.8+25.6*\j,165) {\itshape skip};
+\foreach \letter [count=\j from 0] in \VLletters
+  \node at (279.8+25.6*\j,147) {\letter};
+\draw[rule] (267,138) rectangle (395,156);
+\foreach \j in {1,...,4} \draw[fine] (267+25.6*\j,138)--++(0,18);
+\node[rule,rounded corners=2pt,minimum width=128pt,minimum height=25pt,align=center]
+  at (331,187.5) {Joint online softmax\\[-1pt]with kept text scores};
+\draw[history] (331,201) |- (153,210.45);
+\node[text=blue,fill=white,inner xsep=4pt] at (242,210.45)
+  {append contributing tiles to {\fontsize{8}{9}\selectfont$H$}};
 \end{tikzpicture}
 \end{document}

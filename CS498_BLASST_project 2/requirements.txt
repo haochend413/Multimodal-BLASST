@@ -1,0 +1,16 @@
+# Versions we used, with Python 3.11.7 on ARM Linux (NVIDIA GH200).
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.14.0+cu130
+torchvision==0.29.1
+triton==3.8.0
+transformers==4.57.6
+lmms-eval @ git+https://github.com/EvolvingLMMs-Lab/lmms-eval.git@c144e905aede8153ba4e8cdf6930b66fd775e781
+nvidia-modelopt[hf]==0.47.0
+accelerate==1.16.0
+datasets==4.8.5
+huggingface_hub==0.36.2
+qwen-vl-utils==0.0.14
+filelock==3.32.4
+numpy==2.4.6
+pillow==12.3.0
+pytest==9.1.1

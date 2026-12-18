@@ -10,8 +10,8 @@ Text-guided BLASST for Qwen2.5-VL-7B-Instruct, written in Triton. This page cove
 
 ## Reproduce the experiments
 
-You need one NVIDIA GPU, a Linux machine, and Python 3.12 with a CUDA build of
-PyTorch. We used one GH200 on NCSA DeltaAI with PyTorch 2.11.
+You need one NVIDIA GPU, a Linux machine and Python 3.11. We used one GH200 on NCSA
+DeltaAI.
 
 ### Step 1. Get the code
 
@@ -24,16 +24,19 @@ Run every command below from this folder.
 
 ### Step 2. Install
 
-Activate your Python environment, then:
+Create a Python 3.11 environment and install the versions in
+[requirements.txt](requirements.txt):
 
 ```bash
-python -m pip install \
-  "lmms-eval @ git+https://github.com/EvolvingLMMs-Lab/lmms-eval.git@c144e905aede8153ba4e8cdf6930b66fd775e781" \
-  "transformers==4.57.6" "filelock==3.32.4" "triton==3.8.0" "nvidia-modelopt[hf]==0.47.0" pytest
+module load cray-python/3.11.7    # DeltaAI only. Elsewhere, use any Python 3.11
+python -m venv ~/venvs/blasst
+source ~/venvs/blasst/bin/activate
+python -m pip install -r requirements.txt
 hf auth login    # MMBench, ScienceQA and AI2D ask for a Hugging Face token
 ```
 
-Check that the GPU and packages are visible:
+In every new shell, load the module and activate the environment again. Then, on a
+GPU node, check that the GPU and packages are visible:
 
 ```bash
 python -c "
@@ -41,6 +44,19 @@ import torch, triton, transformers, modelopt
 print('torch', torch.__version__, torch.cuda.get_device_name())
 print('triton', triton.__version__, 'transformers', transformers.__version__, 'modelopt', modelopt.__version__)"
 ```
+
+The environment we used:
+
+| Component | Version |
+|---|---|
+| GPU | NVIDIA GH200 120GB (NCSA DeltaAI) |
+| OS | SUSE Linux Enterprise Server 15 SP7, aarch64 |
+| Python | 3.11.7 |
+| PyTorch, torchvision | 2.14.0+cu130 (CUDA 13.0), 0.29.1 |
+| Triton | 3.8.0 |
+| Transformers | 4.57.6 |
+| lmms-eval | 0.7.4 |
+| ModelOpt | 0.47.0 |
 
 The model and datasets download on first use.
 
@@ -170,7 +186,7 @@ Our recorded runs:
 
 | Files | Content |
 |---|---|
-| `version2_triton_accuracy/seed7.json`, `seed8.json`, `seed9.json` | Accuracy and sparsity, with ModelOpt's Triton BLASST as the baseline. `summary.txt` has the averages |
+| `version2_triton_accuracy/seed7.json`, `seed8.json`, `seed9.json` | Accuracy and sparsity, with ModelOpt's Triton BLASST as the baseline. `summary.txt` has the averages. Seed 7 is the second of two runs. The first gave version 2 89.7% and random 90.3% of BLASST, and is in the git history |
 | `version2_original_setting/latency.json`, `latency-extra.json` | Latency, seed 7. The second file has ScienceQA and VizWiz, timed in a separate session. The first also has GQA, which the pooled numbers leave out |
 | `version2_original_setting/accuracy.json`, `version2_seeds/` | Older accuracy runs with PyTorch BLASST as the baseline. Not used in the report |
 

@@ -78,8 +78,8 @@ warm-up and once timed, and the arm order alternates. Medians are nearest-rank p
 
 ## 2. Setup
 
-You need one CUDA GPU and Python 3.12 with a CUDA build of PyTorch. The earlier
-runs used a GH200 with PyTorch 2.11. Run everything from `CS498_BLASST_project 2`.
+You need one CUDA GPU and the environment from step 2 of the
+[main README](../README.md). Run everything from `CS498_BLASST_project 2`.
 
 ```bash
 python -m pip install \

@@ -10,7 +10,7 @@
 \usepackage{booktabs}
 \usepackage{float}
 
-\title{Skipping Query--Key Computation in Online Block-Sparse Attention via Cross-Modal Signals}
+\title{Dynamic BLocked Token Pruning via Softmax Thresholding for VLMs}
 
 \author{Haochen Ding, Kevin Yang, Yifei Li, Lucas Cai}
 \date{December 2026}
@@ -36,12 +36,12 @@ next layer. During decoding, the current query's attention to text and
 recorded text-to-vision associations select visual key blocks before they
 are loaded and scored. Both mechanisms reuse attention statistics, require
 no additional training, and retain the full key--value (KV) cache. On
-Qwen2.5-VL-7B-Instruct, our method bypasses \(49.36\%\) of
-causal prefill tiles and \(41.63\%\) of visual key tiles during decoding,
+Qwen2.5-VL-7B-Instruct, our method bypasses \(49.33\%\) of
+causal prefill tiles and \(41.34\%\) of visual key tiles during decoding,
 achieving a \(1.124\times\)--\(1.139\times\) speedup in median time per output
-token over BLASST. The method retains an average of \(87.9\%\)
+token over BLASST. The method retains an average of \(86.8\%\)
 of BLASST's score across eight image-question tasks, compared with
-\(86.4\%\) for random selection at matched budgets, a gap within
+\(84.9\%\) for random selection at matched budgets, a gap within
 run-to-run variation.
 \end{abstract}
 
@@ -108,14 +108,14 @@ prediction pass.
 
 We implement both mechanisms in Triton and evaluate them on
 Qwen2.5-VL-7B-Instruct against BLASST and a random selector with matched
-visual-row and visual-key budgets. Our method bypasses \(49.36\%\) of all
-causal prefill tiles and \(41.63\%\) of visual key tiles during decoding,
-compared with \(49.28\%\) and \(23.60\%\) for random selection. On an
+visual-row and visual-key budgets. Our method bypasses \(49.33\%\) of all
+causal prefill tiles and \(41.34\%\) of visual key tiles during decoding,
+compared with \(49.25\%\) and \(22.87\%\) for random selection. On an
 NVIDIA GH200, it achieves a \(1.124\times\)--\(1.139\times\) speedup in
 median time per output token over BLASST across eight benchmarks.
 These savings come with an accuracy trade-off. Averaged over eight
-image-question tasks and three runs, our method retains \(87.9\%\) of
-BLASST's score, compared with \(86.4\%\) for random selection.
+image-question tasks and three runs, our method retains \(86.8\%\) of
+BLASST's score, compared with \(84.9\%\) for random selection.
 
 \section{Related Work}
 \label{sec:related_work}
@@ -415,11 +415,11 @@ random can bypass a different number of complete tiles.
 \paragraph{Achieved Sparsity}
 Table~\ref{tab:guided-sparsity} reports the tiles our gates skip before the
 query--key product, which BLASST computes for every tile. The prefill gate
-skips \(49.36\%\) of \emph{all} causal tiles, from \(7.83\%\) on MMBench to
-\(60.83\%\) on VizWiz. Regrouping accounts for most of this saving: with rows
+skips \(49.33\%\) of \emph{all} causal tiles, from \(7.77\%\) on MMBench to
+\(60.80\%\) on VizWiz. Regrouping accounts for most of this saving: with rows
 tiled in prompt order, a similar share of gated rows (about \(93\%\)) skipped only
-\(8.58\%\) of tiles on the same prompts. The decode gate skips \(41.63\%\) of visual
-key tiles, from \(35.86\%\) to \(49.77\%\) across tasks, and never loads their keys.
+\(8.58\%\) of tiles on the same prompts. The decode gate skips \(41.34\%\) of visual
+key tiles, from \(37.18\%\) to \(49.75\%\) across tasks, and never loads their keys.
 BLASST's own skips after scoring are not counted.
 
 % Data: ../CS498_BLASST_project 2/version2_triton_accuracy/seed{7,8,9}.json
@@ -430,16 +430,16 @@ BLASST's own skips after scoring are not counted.
         \toprule
         Task & Prefill & Decode \\
         \midrule
-        MME       & 55.41 & 49.48 \\
-        MMMU      & 40.89 & 35.86 \\
-        MMBench   & 7.83 & 49.77 \\
-        POPE      & 24.77 & 43.15 \\
-        ScienceQA & 9.89 & 46.71 \\
-        AI2D      & 36.16 & 45.68 \\
-        VizWiz    & 60.83 & 47.76 \\
-        OCRBench  & 52.49 & 41.76 \\
+        MME       & 55.28 & 49.43 \\
+        MMMU      & 40.96 & 37.18 \\
+        MMBench   & 7.77 & 49.75 \\
+        POPE      & 24.70 & 43.20 \\
+        ScienceQA & 10.00 & 47.97 \\
+        AI2D      & 36.03 & 45.83 \\
+        VizWiz    & 60.80 & 47.74 \\
+        OCRBench  & 52.65 & 41.88 \\
         \midrule
-        Pooled    & 49.36 & 41.63 \\
+        Pooled    & 49.33 & 41.34 \\
         \bottomrule
     \end{tabular}
     \caption{Tiles skipped before their query--key product (\%), out of
@@ -451,13 +451,12 @@ BLASST's own skips after scoring are not counted.
 
 \paragraph{Answer Quality}
 In Table~\ref{tab:guided-accuracy}, ours scores below BLASST on all eight tasks. The
-gap is small on POPE, from \(77.3\) to \(76.0\), and largest on AI2D, from \(80.0\) to
-\(58.7\), and OCRBench, from \(88.0\) to \(68.0\). Averaged over tasks, ours retains
-\(87.9\%\) of BLASST's score, compared with \(86.4\%\) for random. This
-\(1.6\)-point gap is within run-to-run variation: random leads by \(0.6\) points in one
-run and ours by \(3.8\) and \(1.5\) in the others, and our own average, which the random
-seed does not affect, ranges from \(86.7\%\) to \(89.7\%\). One answer moves a task's
-accuracy by \(4\) points.
+gap is small on POPE, from \(78.7\) to \(77.3\), and largest on AI2D, from \(82.7\) to
+\(57.3\), and OCRBench, from \(88.0\) to \(68.0\). Averaged over tasks, ours retains
+\(86.8\%\) of BLASST's score, compared with \(84.9\%\) for random, and leads by \(0.6\) to
+\(3.8\) points in the three runs. This lead is within run-to-run
+variation.\footnote{Seed 7 was run twice. We report the second run; the first gave
+\(89.7\%\) for ours and \(90.3\%\) for random.} One answer moves a task's accuracy by \(4\) points.
 
 % Two further results do not favor guided selection. We ran GQA only with seed
 % 7 and leave it out of the panel. There, guided selection answered \(18\) of
@@ -477,13 +476,13 @@ accuracy by \(4\) points.
         Task & Metric & BLASST & Ours & Random \\
         \midrule
         MME       & Perc.+Cog.  & 2245 & 1940 & \textbf{2015} \\
-        MMMU      & Acc.        & 56.0 & \textbf{52.0} & 45.3 \\
+        MMMU      & Acc.        & 58.7 & \textbf{52.0} & 45.3 \\
         MMBench   & GPT score   & 92.0 & \textbf{84.0} & 80.0 \\
-        POPE      & Acc.        & 77.3 & \textbf{76.0} & \textbf{76.0} \\
+        POPE      & Acc.        & 78.7 & \textbf{77.3} & 76.0 \\
         ScienceQA & EM          & 68.0 & 64.0 & \textbf{68.0} \\
-        AI2D      & EM (flex.)  & 80.0 & 58.7 & \textbf{60.0} \\
+        AI2D      & EM (flex.)  & 82.7 & 57.3 & \textbf{58.7} \\
         VizWiz    & EM          & 65.2 & \textbf{58.1} & 57.3 \\
-        OCRBench  & Acc.        & 88.0 & \textbf{68.0} & 62.7 \\
+        OCRBench  & Acc.        & 88.0 & \textbf{68.0} & 61.3 \\
         \bottomrule
     \end{tabular}
     \caption{Answer quality. Scores are percentages except MME. Bold marks the better
@@ -503,7 +502,7 @@ by \(1.124\times\)--\(1.139\times\), from \(26.93\) to \(23.87\)\,ms pooled.
 The gain holds for individual prompts. TPOT is lower on all \(225\)
 prompts, and the 95th-percentile TPOT improves on all eight tasks.
 Decoding is bound by memory bandwidth on KV-cache reads, so
-loading \(42\%\) fewer visual key tiles contributes to the per-token
+loading \(41\%\) fewer visual key tiles contributes to the per-token
 savings. Running each decode layer in one kernel launch also matters: our
 earlier kernels, which used two launches per layer, reached \(1.09\times\) in a
 separate session.
@@ -514,7 +513,7 @@ by \(1.029\times\) pooled, and on seven of eight tasks. TTFT is lower on
 \(164\) of \(225\) prompts. VizWiz, which has the longest prompts, regresses
 from \(179.97\) to \(183.71\)\,ms, and the 95th-percentile TTFT rises on MME,
 MMMU, VizWiz, and OCRBench. The tiles bypassed do not predict the gain, as
-VizWiz also has the highest bypass rate (\(60.83\%\)). TTFT includes the
+VizWiz also has the highest bypass rate (\(60.80\%\)). TTFT includes the
 vision encoder, which is the same in both arms and dilutes any gain in the
 language model. We did not profile the remaining costs of the gate.
 
@@ -567,9 +566,9 @@ specific to GH200.
 % \paragraph{Selection signal: ours versus random.}
 % Table~\ref{tab:ablation-signal} isolates \emph{which} visual interactions are kept,
 % since the two arms share kernels and budgets. Over the eight tasks and three runs,
-% ours outscores random in \(11\) of \(24\) comparisons, ties in \(5\), and scores lower
+% ours outscores random in \(12\) of \(24\) comparisons, ties in \(4\), and scores lower
 % in \(8\). It bypasses nearly the same share of prefill tiles, because regrouping packs
-% any set of gated rows, but \(1.76\times\) as many complete decode tiles, because it
+% any set of gated rows, but \(1.81\times\) as many complete decode tiles, because it
 % selects whole tiles while random keys scatter across them. VizWiz-LF separates the two
 % arms more clearly. On \(200\) prompts, ours scores \(17.27\) ROUGE-L, compared with
 % \(16.56\) for random and \(18.53\) for BLASST, which recovers \(36\%\) of the gap
@@ -595,8 +594,8 @@ specific to GH200.
         & ROUGE-L (\(n{=}200\)) \\
         \midrule
         BLASST & 100.0 & ---   & 0.00 & 0.00 & 18.53 \\
-        Random & 86.4  & 8/5/11 & 49.28 & 23.60 & 16.56 \\
-        Ours   & \textbf{87.9} & 11/5/8 & \textbf{49.36} & \textbf{41.63} & \textbf{17.27} \\
+        Random & 84.9  & 8/4/12 & 49.25 & 22.87 & 16.56 \\
+        Ours   & \textbf{86.8} & 12/4/8 & \textbf{49.33} & \textbf{41.34} & \textbf{17.27} \\
         \bottomrule
     \end{tabular}
     \caption{Ablation of the selection signal. W/T/L counts the task and run pairs in

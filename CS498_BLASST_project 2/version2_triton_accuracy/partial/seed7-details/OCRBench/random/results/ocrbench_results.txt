@@ -8,11 +8,11 @@ Handwriting Recognition(Total 50): 1
 Digit String Recognition(Total 50): 1
 Non-Semantic Text Recognition(Total 50): 1
 -------------------------------------------------------------
-Scene Text-centric VQA(Total 200): 5
+Scene Text-centric VQA(Total 200): 4
 ----------------------------------------------------------
 Doc-oriented VQA(Total 200): 1
 ----------------------------------------------------------------
 Key Information Extraction(Total 200): 0
 Handwritten Mathematical Expression Recognition(Total 100): 1
 --------------------- Final Score ------------------------------
-Final Score(Total 1000): 16
+Final Score(Total 1000): 15

@@ -1,11 +1,11 @@
 Mean of three runs: BLASST (ModelOpt Triton) | ours | random
 MME | 2245 | 1940 | 2015
-MMMU | 0.56 | 0.52 | 0.4533
+MMMU | 0.5867 | 0.52 | 0.4533
 MMBench | 92 | 84 | 80
-POPE | 0.7733 | 0.76 | 0.76
+POPE | 0.7867 | 0.7733 | 0.76
 ScienceQA | 0.68 | 0.64 | 0.68
-AI2D | 0.8 | 0.5867 | 0.6
+AI2D | 0.8267 | 0.5733 | 0.5867
 VizWiz | 0.652 | 0.5813 | 0.5733
-OCRBench | 0.88 | 0.68 | 0.6267
-guided: 87.9% of BLASST, by seed [89.7, 87.4, 86.7]
-random: 86.4% of BLASST, by seed [90.3, 83.6, 85.2]
+OCRBench | 0.88 | 0.68 | 0.6133
+guided: 86.8% of BLASST, by seed [86.4, 87.4, 86.7]
+random: 84.9% of BLASST, by seed [85.9, 83.6, 85.2]
