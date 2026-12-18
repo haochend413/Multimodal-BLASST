@@ -1,4 +1,4 @@
-% Two visual positions per tile, ordered 0 then 1.
+% Two visual positions per tile, ordered 1 then 2.
 \documentclass[border=1pt]{standalone}
 \usepackage{times,tikz}
 \begin{document}
@@ -12,11 +12,10 @@
 \path[use as bounding box] (0,0) rectangle (396,113);
 % Text-to-vision votes, with one column per visual position.
 \node at (89,5) {\itshape Text-to-vision votes, layer $\ell$};
-\node at (264,5) {\itshape Visual self-attention, layer $\ell+1$};
+\node at (264,5) {\itshape Regrouped visual rows, layer $\ell+1$};
 \foreach \i/\name in {0/A,1/B,2/C,3/D,4/E}{
   \node at (37+25*\i,18) {\name};
   \node at (226+20*\i,18) {\name};
-  \node at (205,32+18*\i) {\name};
 }
 \foreach \i/\word in {0/What,1/color,2/is,3/your,4/car,5/?}
   \node[anchor=east] at (20,28.5+11*\i) {\word};
@@ -27,44 +26,42 @@
 \foreach \i in {0,...,6} \draw[fine] (24.5,23+11*\i) -- ++(125,0);
 \foreach \i in {0,...,4} \draw[fine] (37+25*\i,23) -- ++(0,66);
 \foreach \i in {0,...,5} \draw[rule] (24.5+25*\i,23) -- ++(0,66);
-% Read the same keep vector horizontally as keys, then vertically as queries.
+% The OR gives one keep bit per visual position.
 \node[anchor=east] at (20,105) {OR};
-\node at (188,18) {Keep};
 \foreach \b [count=\i from 0] in {1,1,1,0,1,0,1,0,0,0}{
-  \ifnum\b=1
-    \fill[sage] (24.5+12.5*\i,98) rectangle ++(12.5,14);
-    \fill[sage] (181,23+9*\i) rectangle ++(14,9);
-  \fi
+  \ifnum\b=1 \fill[sage] (24.5+12.5*\i,98) rectangle ++(12.5,14);\fi
   \node at (30.75+12.5*\i,105) {\b};
-  \node at (188,27.5+9*\i) {\b};
 }
 \draw[rule] (24.5,98) -- ++(125,0);
-\draw[arrow] (152,105) .. controls (173,105) and (158,68) .. (178,68);
-% Eligible pairs are green. Slashes mark rows masked after QK.
+% Rows with a vote come first, then gated rows, each in prompt order.
+\node at (182,18) {Keep};
+\foreach \name/\b [count=\i from 0] in {A_1/1,A_2/1,B_1/1,C_1/1,D_1/1,B_2/0,C_2/0,D_2/0,E_1/0,E_2/0}{
+  \ifnum\b=1 \fill[sage] (175,23+9*\i) rectangle ++(14,9);\fi
+  \node at (182,27.5+9*\i) {\b};
+  \node[font=\fontsize{7.5}{8}\selectfont] at (203,27.5+9*\i) {$\mathrm{\name}$};
+}
+\draw[arrow] (152,105) .. controls (170,105) and (154,68) .. (172,68);
+% Slot, then number of causally visible visual keys for that row.
 \begin{scope}[shift={(216,23)}]
-  \foreach \r in {0,1,2,4,6}
-    \fill[sage] (0,9*\r) rectangle (10*\r+10,9*\r+9);
-  \foreach \r in {3,5,7}{
-    \fill[mist] (0,9*\r) rectangle (10*\r+10,9*\r+9);
-    \foreach \c in {0,...,\r}
-      \draw[ink!55,line width=.5pt] (10*\c+3,9*\r+6.5) -- ++(4,-4);
-  }
-  \foreach \i in {0,...,4}{
-    \draw[fine] (10+20*\i,0) -- (10+20*\i,72);
-    \ifnum\i<4 \draw[fine] (0,9+18*\i) -- ++(100,0);\fi
-    \fill[mist] (20*\i,72) rectangle ++(20,18);
-    \draw[ink!62,line width=.62pt] (20*\i+6,77) -- ++(8,8) (20*\i+6,85) -- ++(8,-8);
-  }
+  \foreach \r/\w in {0/1,1/2,2/3,3/5,4/7}
+    \fill[sage] (0,9*\r) rectangle (10*\w,9*\r+9);
+  \fill[mist] (0,45) rectangle (40,54);
+  \foreach \c in {0,...,3} \draw[ink!55,line width=.5pt] (10*\c+3,51.5) -- ++(4,-4);
+  \foreach \y/\n in {54/3,72/4}
+    \foreach \i in {0,...,\n}{
+      \fill[mist] (20*\i,\y) rectangle ++(20,18);
+      \draw[ink!62,line width=.62pt] (20*\i+6,\y+5) -- ++(8,8) (20*\i+6,\y+13) -- ++(8,-8);
+    }
+  \foreach \i in {0,...,4} \draw[fine] (10+20*\i,0) -- ++(0,54);
+  \foreach \i in {0,1,2} \draw[fine] (0,9+18*\i) -- ++(100,0);
   \foreach \i in {0,...,5}{
     \draw[rule] (20*\i,0) -- ++(0,90);
     \draw[rule] (0,18*\i) -- ++(100,0);
   }
 \end{scope}
-\foreach \y/\desc in {32/{Score both rows},68/{Mask the second\\row after scoring},104/{Skip all five tiles}}{
-  \ifnum\y=68
-    \draw[rule] (318,42) -- (321,42) -- (321,94) -- (318,94) (321,68) -- (327,68);
-  \else \draw[rule] (319,\y) -- ++(8,0);\fi
-  \node[align=left,anchor=west] at (331,\y) {\desc};
+\foreach \a/\b/\desc in {25/57/{Score\\eligible rows},61/75/{One mixed tile},79/111/{Gated rows only:\\skip visual keys}}{
+  \draw[rule] (318,\a) -- (321,\a) -- (321,\b) -- (318,\b);
+  \node[align=left,anchor=west] at (326,{(\a+\b)/2}) {\desc};
 }
 \end{tikzpicture}
 \end{document}

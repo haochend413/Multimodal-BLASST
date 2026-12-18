@@ -1,0 +1,137 @@
+% Prefill and decode in one figure, linked by the visual history H.
+% Two visual positions per tile, ordered 1 then 2. Same example as prefill.tex and decode.tex.
+\documentclass[border=1pt]{standalone}
+\usepackage{times,tikz}
+\begin{document}
+\begin{tikzpicture}[x=1pt,y=-1pt,every node/.style={inner sep=0pt,font=\fontsize{8.5}{9.5}\selectfont,text=ink},
+  fine/.style={draw=black!18,line width=.25pt},rule/.style={draw=black!60,line width=.45pt},
+  small/.style={font=\fontsize{7}{8}\selectfont},band/.style={anchor=west,font=\fontsize{10}{11}\bfseries\selectfont},
+  gate/.style={draw=green,->,>=stealth,line width=1.1pt},history/.style={draw=blue,->,>=stealth,line width=1.1pt}]
+\definecolor{ink}{HTML}{1F2933}
+\definecolor{green}{HTML}{1FA64A}   % votes, kept rows, loaded tiles
+\definecolor{mint}{HTML}{B9F0C5}
+\definecolor{blue}{HTML}{1C7ED6}    % visual history
+\definecolor{sky}{HTML}{CFE8FF}
+\definecolor{skip}{HTML}{ECEEF0}    % skipped work
+\path[use as bounding box] (0,0) rectangle (396,221);
+
+% ---- Prefill: text-to-vision decisions of one layer ----
+\node[band] at (0,5) {Prefill};
+\node at (135,5) {\itshape Text-to-vision votes, layer $\ell$};
+\foreach \i/\name in {0/A,1/B,2/C,3/D,4/E} \node at (91+22*\i,16) {\name};
+\node[anchor=east] at (75,27) {OR of votes};
+\foreach \b [count=\i from 0] in {1,1,1,0,1,0,1,0,0,0}{
+  \ifnum\b=1 \fill[mint] (80+11*\i,22) rectangle ++(11,10);\fi
+  \node at (85.5+11*\i,27) {\b};
+}
+\draw[rule] (80,22) rectangle ++(110,10);
+\foreach \i/\word in {0/What,1/color,2/is,3/your,4/car,5/?}
+  \node[anchor=east] at (75,41.5+9*\i) {\word};
+\foreach \x/\y in {0/0,1/1,2/1,0/2,1/3,4/3,0/4,6/4,1/5}{
+  \fill[mint] (80+11*\x,37+9*\y) rectangle ++(11,9);
+  \fill[green] (85.5+11*\x,41.5+9*\y) circle (2pt);
+}
+\foreach \i in {1,...,5} \draw[fine] (80,37+9*\i) -- ++(110,0);
+\foreach \i in {0,...,4} \draw[fine] (91+22*\i,37) -- ++(0,54);
+\foreach \i in {1,...,4} \draw[rule] (80+22*\i,37) -- ++(0,54);
+\draw[rule] (80,37) rectangle ++(110,54);
+
+% ---- Votes choose the visual rows of the next layer ----
+\node at (300,5) {\itshape Regrouped visual rows, layer $\ell+1$};
+\draw[gate] (192,27) -- (222,27);
+\node[small,text=green] at (206,20.5) {next};
+\node[small,text=green] at (206,33.5) {layer};
+\foreach \i/\name in {0/A,1/B,2/C,3/D,4/E} \node at (263+18*\i,16) {\name};
+\foreach \name/\b [count=\i from 0] in {A_1/1,A_2/1,B_1/1,C_1/1,D_1/1,B_2/0,C_2/0,D_2/0,E_1/0,E_2/0}{
+  \ifnum\b=1 \fill[mint] (225,22+7*\i) rectangle ++(12,7);\fi
+  \node[small] at (231,25.5+7*\i) {\b};
+  \node[small] at (245.5,25.5+7*\i) {$\mathrm{\name}$};
+}
+\begin{scope}[shift={(254,22)}]
+  \foreach \r/\w in {0/1,1/2,2/3,3/5,4/7} \fill[mint] (0,7*\r) rectangle (9*\w,7*\r+7);
+  \fill[skip] (0,35) rectangle (36,42);
+  \foreach \c in {0,...,3} \draw[black!55,line width=.5pt] (9*\c+3,40) -- ++(3,-3);
+  \foreach \y/\n in {42/3,56/4}
+    \foreach \i in {0,...,\n}{
+      \fill[skip] (18*\i,\y) rectangle ++(18,14);
+      \draw[black!55,line width=.6pt] (18*\i+6,\y+4) -- ++(6,6) (18*\i+6,\y+10) -- ++(6,-6);
+    }
+  \foreach \i in {0,...,4} \draw[fine] (9+18*\i,0) -- ++(0,42);
+  \foreach \i in {0,1,2} \draw[fine] (0,7+14*\i) -- ++(90,0);
+  \foreach \i in {0,...,5}{\draw[rule] (18*\i,0) -- ++(0,70); \draw[rule] (0,14*\i) -- ++(90,0);}
+\end{scope}
+\foreach \a/\b/\desc in {23/49/score,51/63/mixed,65/91/skip}{
+  \draw[rule] (347,\a) -- (350,\a) -- (350,\b) -- (347,\b);
+  \node[anchor=west] at (354,{(\a+\b)/2}) {\desc};
+}
+
+% ---- The same votes, per text row and tile, become the history ----
+\draw[history] (135,93) -- (135,109);
+\node[anchor=west,text=blue] at (140,101) {record the voted tiles of each text row};
+\draw[black!30,densely dashed,line width=.5pt] (0,101) -- (128,101) (294,101) -- (396,101);
+
+% ---- Decode: kept text tiles look up their rows of H ----
+\node[band] at (0,109) {Decode};
+\node[anchor=west] at (196,116) {\itshape history $H$};
+\node[small] at (11,120.5) {$r_j$};
+\node[small] at (35,120.5) {test};
+\foreach \i/\name in {0/A,1/B,2/C,3/D,4/E} \node at (91+22*\i,116) {\name};
+\foreach \y/\h/\v/\decision in {122/18/1.00/keep,140/18/0.12/skip,158/18/0.80/keep,176/9/0.45/keep}{
+  \node at (11,{\y+\h/2}) {\v};
+  \node at (35,{\y+\h/2}) {\itshape\decision};
+  \draw[rule] (51,\y+1) -- ++(-3,0) -- ++(0,\h-2) -- ++(3,0);
+}
+\fill[skip] (80,140) rectangle ++(110,18);
+\foreach \word/\bits [count=\r from 0] in {What/{1,0,0,0,0},color/{1,1,0,0,0},is/{1,0,0,0,0},your/{1,0,1,0,0},
+                                          car/{1,0,0,1,0},?/{1,0,0,0,0},It/{1,0,0,1,0}}{
+  \node[anchor=east] at (75,126.5+9*\r) {\word};
+  \foreach \b [count=\c from 0] in \bits{
+    \ifnum\b=1
+      \ifnum\r=2\else\ifnum\r=3\else \fill[sky] (80+22*\c,122+9*\r) rectangle ++(22,9);\fi\fi
+      \node at (91+22*\c,126.5+9*\r) {1};
+    \else \node[text=black!40] at (91+22*\c,126.5+9*\r) {0};\fi
+  }
+}
+\foreach \i in {1,...,4} \draw[fine] (80+22*\i,122) -- ++(0,63);
+\foreach \y in {140,158,176} \draw[rule] (80,\y) -- ++(110,0);
+\draw[rule] (80,122) rectangle ++(110,63);
+\node[anchor=west,small] at (194,149) {\parbox{34pt}{\raggedright prompt\\text}};
+\node[anchor=west,small] at (194,180.5) {generated};
+\node[anchor=east] at (75,194) {OR of kept rows};
+\foreach \b [count=\i from 0] in {1,1,0,1,0}{
+  \ifnum\b=1 \fill[mint] (80+22*\i,189) rectangle ++(22,10);\fi
+  \node at (91+22*\i,194) {\b};
+}
+\draw[rule] (80,189) rectangle ++(110,10);
+
+% ---- Only the selected visual tiles are loaded ----
+\node at (311,116) {\itshape Visual KV cache, step $t$};
+\draw[gate] (192,194) -- (236,194) -- (236,136) -- (253,136);
+\foreach \i/\name/\bit in {0/A/1,1/B/1,2/C/0,3/D/1,4/E/0}{
+  \ifnum\bit=1
+    \fill[mint] (256+22*\i,128) rectangle ++(22,16);
+    \draw[gate,line width=.8pt] (267+22*\i,145) -- ++(0,12);
+  \else
+    \fill[skip] (256+22*\i,128) rectangle ++(22,16);
+    \node[small] at (267+22*\i,151) {\itshape skip};
+  \fi
+  \node at (267+22*\i,136) {\name};
+}
+\foreach \i in {1,...,4} \draw[fine] (256+22*\i,128) -- ++(0,16);
+\draw[rule] (256,128) rectangle ++(110,16);
+\node[draw=black!60,line width=.45pt,rounded corners=2pt,minimum width=110pt,minimum height=22pt,align=center]
+  at (311,169) {Joint online softmax\\[-1pt]with kept text scores};
+\draw[rule,->,>=stealth] (367,169) -- (381,169);
+\node[small,anchor=west] at (383,169) {out};
+
+% ---- Feedback: the tiles used at step t become a new row of H ----
+\draw[history] (311,181) -- (311,212) -- (193,212);
+\node[text=blue] at (252,206) {append to $H$ for later steps};
+\node[anchor=east] at (75,212) {query $t$: is};
+\foreach \b [count=\i from 0] in {1,1,0,1,0}{
+  \ifnum\b=1 \fill[sky] (80+22*\i,207) rectangle ++(22,10);\node at (91+22*\i,212) {1};
+  \else \node[text=black!40] at (91+22*\i,212) {0};\fi
+}
+\draw[blue,densely dashed,line width=.7pt] (80,207) rectangle ++(110,10);
+\end{tikzpicture}
+\end{document}

@@ -187,159 +187,155 @@ at each step using visual attention mass, and VAPOR~\citep{vapor} caches
 visual attention outputs and refreshes them when needed.
 
 \section{Methodology}
-
+\begin{figure}[t]
+  \centering
+  \includestandalone[width=\linewidth]{prefill_decode}
+  \caption{Prefill and decode share one signal. Text-to-vision votes select the
+  visual rows of the next layer (green) and are recorded per text row as the
+  history \(H\) (blue). During decoding, the rows of \(H\) in kept text tiles select
+  the visual tiles to load, and the tiles used at step \(t\) are appended to
+  \(H\). Gated rows in the mixed tile ignore visual keys. The history is kept
+  separately for each layer and head.}
+  \label{fig:prefill-decode}
+\end{figure}
 \subsection{Blocked Attention Sparsity via Softmax Thresholding}
 
-BLASST~\citep{blasst} applies a tile-level skip test inside online
-softmax. For query row \(i\) and key tile \(j\), let
-\(\widetilde{m}_{ij}\) be the largest valid score in the tile and
-\(m_{ij}\) be the running maximum through that tile. The kernel
-skips a tile when
+FlashAttention~\citep{flashattention} computes exact attention without storing
+the full score matrix. It divides the matrix into tiles of \(B\) query rows
+(one during decoding) by \(B\) key columns and processes the key tiles of each
+query tile in sequence. Let \(s_{ik}\) be the scaled query--key score of row
+\(i\) and key \(k\), and let \(\mathcal{B}_j\) be the valid keys in tile
+\(j\). The scores of a tile first give its row maximum
+\(\widetilde{m}_{ij}\) and the running maximum \(m_{ij}\):
 \[
-    \widetilde{m}_{ij}-m_{ij}<\log\lambda
-    \qquad \text{for every valid query row }i .
+    \widetilde{m}_{ij} = \max_{k\in\mathcal{B}_j} s_{ik},
+    \qquad
+    m_{ij} = \max\bigl(m_{i,j-1},\, \widetilde{m}_{ij}\bigr),
+    \qquad m_{i0}=-\infty .
 \]
-The largest unnormalized weight in each skipped row is then below
-\(\lambda\) relative to the running maximum. The test reuses statistics
-already computed by online softmax. It still requires the tile's
-query--key product, but avoids the softmax update and probability--value
-product for skipped tiles. BLASST's decode kernel also avoids loading
-their value blocks.
+Online softmax then uses \(m_{ij}\) to rescale and extend a normalizer
+\(d_{ij}\) and a weighted value sum \(o_{ij}\), both starting from zero:
+\[
+    d_{ij} = e^{m_{i,j-1}-m_{ij}}\, d_{i,j-1}
+        + \sum_{k\in\mathcal{B}_j} e^{s_{ik}-m_{ij}},
+    \qquad
+    o_{ij} = e^{m_{i,j-1}-m_{ij}}\, o_{i,j-1}
+        + \sum_{k\in\mathcal{B}_j} e^{s_{ik}-m_{ij}}\, v_k .
+\]
+The output of row \(i\) is \(o_{ij}/d_{ij}\) after the last key tile.
+
+BLASST~\citep{blasst} adds a skip decision between these two steps. Given a
+threshold \(\lambda\), we say that row \(i\) \emph{retains} the keys
+\[
+    \mathcal{K}_i = \bigl\{\, k \;:\; s_{ik}-m_{i,j(k)} \geq \log\lambda \,\bigr\},
+\]
+where \(j(k)\) is the tile containing \(k\). BLASST skips tile \(j\) when no
+row of the query tile retains a key in it, which is equivalent to
+\(\widetilde{m}_{ij}-m_{ij}<\log\lambda\) for every row \(i\). All weights
+\(e^{s_{ik}-m_{ij}}\) in a skipped tile are therefore below \(\lambda\). Skipping
+avoids the updates of \(d\) and \(o\) and, during decoding, the value load, but
+the decision needs \(s_{ik}\), so every tile still pays for its query--key product.
+Our two gates reuse the retained sets \(\mathcal{K}_i\) to avoid
+this product. We write \(\lambda_{\mathrm{pre}}\) and
+\(\lambda_{\mathrm{dec}}\) for the prefill and decode thresholds,
+\(\mathcal{T}\) and \(\mathcal{V}\) for the text and visual positions, and add
+layer and head indices \(\ell\) and \(h\) where needed.
 
 \subsection{Prefill Stage: Visual Query Pruning}
 \label{sec:prefill-visual-query-pruning}
 
-The prefill gate uses text-to-vision attention in one decoder layer to
-select visual query rows for vision-to-vision attention in the next (Figure~\ref{fig:prefill-gate}).
-Let \(s_{hik}^{(\ell)}\) be the scaled query--key score at layer \(\ell\)
-and head \(h\) for text query \(i\) and visual key \(k\). Let \(j(k)\)
-denote the key tile containing \(k\), and let \(m_{hi,j(k)}^{(\ell)}\)
-be the running maximum for query \(i\) through that tile. For each
-causally visible text-to-vision pair, the kernel records a vote when
+The prefill gate uses the text-to-vision decisions of one layer to select the
+visual query rows that attend to visual keys in the next. A visual position
+receives a vote when any text row in any head retains it. Together with all text
+rows, the voted positions form the eligible rows of the next layer, and the
+remaining visual rows are gated:
 \[
-    s_{hik}^{(\ell)}-m_{hi,j(k)}^{(\ell)}
-    \geq \log\lambda_{\mathrm{pre}} .
+    A_{\ell+1} = \mathcal{T} \,\cup\, \Bigl(\mathcal{V} \cap
+    \bigcup_{h,\; i\in\mathcal{T}} \mathcal{K}_{\ell h i}\Bigr),
+    \qquad
+    G_{\ell+1} = \mathcal{V} \setminus A_{\ell+1}.
 \]
-This test uses the individual score and the running maximum already
-available inside the prefill kernel. A visual position receives a keep
-vote if any text query in any head passes the test for that position.
-The kernel combines votes across heads and text queries with a logical OR.
 
-\begin{figure}[!htb]
-  \centering
-  \setlength{\abovecaptionskip}{4pt}
-  \includestandalone[width=\linewidth]{prefill}
-  \caption{\emph{Prefill.} Dots mark votes for “What color is your car?”
-  One vote keeps the first row of B active. The kernel masks the second
-  row after scoring. It skips all five tiles in E. Rows are shown in prompt
-  order, before regrouping.}
-  \label{fig:prefill-gate}
-\end{figure}
+% \begin{figure}[!htb]
+%   \centering
+%   \setlength{\abovecaptionskip}{4pt}
+%   \includestandalone[width=\linewidth]{prefill}
+%   \caption{\emph{Prefill.} Dots mark votes for “What color is your car?”
+%   Visual rows with a vote move ahead of the gated rows before tiling. The last
+%   two query tiles hold only gated rows and skip every visual key tile. Text
+%   rows, omitted here, are grouped with the eligible rows.}
+%   \label{fig:prefill-gate}
+% \end{figure}
 
-All visual query rows are eligible in the first layer. In subsequent
-layers, a visual row is eligible to attend to visual keys only if its
-position received a vote in the preceding layer. A row that received no vote
-has its vision-to-vision pairs masked and remains eligible to attend
-to text. Text query rows retain their usual BLASST processing, so a
-visual position can receive a new vote even if its own visual query was
-gated in the current layer. This lets visual rows become eligible again
-as text attention changes across layers.
-
-The gate bypasses an entire query--key product when the key tile contains
-only visual positions and every valid row in the query tile is gated.
-The key tile is then never loaded. When a tile contains both
-gated and eligible pairs, its scores are still computed, and the gated
-visual pairs are masked before the ordinary BLASST test and softmax update.
-The gate changes which interactions are computed while retaining the
-underlying token positions and KV entries.
+All rows are eligible in the first layer. A gated row attends only to text in
+that layer, but it can still receive votes as a key, so visual rows can become
+eligible again as text attention changes across layers.
 
 \paragraph{Query row regrouping.}
-Masking alone saves little computation. Tiled attention in the style of
-FlashAttention~\citep{flashattention} computes the query--key product for a whole tile of \(B\) query
-rows, so a single eligible row forces the product for all of them. Eligible rows are few
-but scattered over the prompt, and most query tiles contain at least one.
-We therefore regroup the rows before forming query tiles. Let
-\(G_{\ell}\) be the set of gated visual rows at layer \(\ell\) and
-\(A_{\ell}\) the remaining rows, which include all text rows. With both
-sets sorted in prompt order, we tile the queries in the order
-\[
-    \pi_{\ell} = \bigl(A_{\ell},\, G_{\ell}\bigr).
-\]
-For a prompt of \(n\) tokens, at most
-\(\lceil |A_{\ell}|/B\rceil\) of the \(\lceil n/B\rceil\) query tiles then
-contain a row from \(A_{\ell}\). Every other query tile holds only gated rows. It
-needs no visual keys, so its rows are scored against the text keys alone,
-packed into dense tiles.
+Eligible rows are few but scattered over the prompt, so we regroup the rows
+before forming query tiles (Figure~\ref{fig:prefill-decode}, top right) to adapt to
+FlashAttention-style computation. With both sets sorted in prompt order, we tile
+the queries in the order
+\(\pi_{\ell} = \bigl(A_{\ell},\, G_{\ell}\bigr)\).
+For a prompt of \(n\) tokens, only the first
+\(\lceil |A_{\ell}|/B\rceil\) of the \(\lceil n/B\rceil\) query tiles
+contain an eligible row. Every other query tile holds only gated rows
+and is scored against the text keys alone, packed into dense tiles.
 
-Regrouping is compatible with tiled online softmax because each query row
-keeps its own running maximum, normalizer, and output, so rows can be
-processed in any order. Only the queries are permuted. Causal and modality
-masks use the original position \(\pi_{\ell}(r)\) of the row in slot \(r\),
-and each output is written back to that position. Query tiles with eligible
-rows visit key tiles in prompt order, which leaves the vote test and the
-visual tile associations below unchanged. The set of gated pairs is
-therefore the same with or without regrouping. What can change is BLASST's
-own decision, because it skips a tile only when all rows in the tile agree,
-and regrouping changes which rows share a tile.
+Regrouping is compatible with online softmax because each row keeps its own
+\(m\), \(d\), and \(o\), so rows can be processed in any order. Query tiles with
+eligible rows still visit key tiles in prompt order, which leaves each text
+row's retained set unchanged, and BLASST applies its tile decision to the
+regrouped rows.
 
-\paragraph{Associations for decoding.}
-Prefill also records a separate association for each layer, head, and text
-position. Let \(H_{\ell h}(i)\) be the set of visual key tiles in which
-text query \(i\) cast at least one vote. A per-position visibility flag
-records whether \(i\) had any valid visual key to attend to. The flag
-distinguishes an observed empty association from a text position with no
-visual context. Decoding uses these two pieces of state.
+% \paragraph{Associations for decoding.}
+% Prefill also records a separate association for each layer, head, and text
+% position. Let \(H_{\ell h}(i)\) be the set of visual key tiles in which
+% text query \(i\) cast at least one vote. A per-position visibility flag
+% records whether \(i\) had any valid visual key to attend to. The flag
+% distinguishes an observed empty association from a text position with no
+% visual context. Decoding uses these two pieces of state.
 
 \subsection{Decode Stage: Visual Key Pruning}
 \label{sec:decode-visual-key-pruning}
 
-The decode gate uses the current query's attention to earlier text to
-choose which visual key blocks to score (Figure~\ref{fig:decode-gate}). At each layer and head, the
-kernel first computes scores against visible text keys, including prompt
-text and generated tokens in the KV cache. For each key tile \(j\), it
-computes the maximum over the text scores in that tile,
-\(\widetilde{m}^{\mathrm{text}}_j\), and the running maximum over text
-scores through the tile, \(m^{\mathrm{text}}_j\). The text tile passes
-the BLASST-style test if it contains a valid text key and
-\[
-    \widetilde{m}^{\mathrm{text}}_j-m^{\mathrm{text}}_j
-    \geq \log\lambda_{\mathrm{dec}} .
-\]
-The kernel uses all visible earlier text positions in the retained
-tiles to look up history. Let \(R_{\ell h}(t)\) be those positions whose
-visibility flags indicate that they had access to visual keys. For
-decode query \(t\), the candidate visual tiles are
+The decode gate uses the current query's attention to earlier text to choose
+which visual key tiles to score (Figure~\ref{fig:prefill-decode}, bottom). It relies on a
+history \(H_{\ell h}(i)\), the visual key tiles that text position \(i\) used at
+layer \(\ell\) and head \(h\). For prompt text, prefill records the tiles that
+contain a retained visual key, \(H_{\ell h}(i)=\{\, j(k) : k\in
+\mathcal{K}_{\ell h i}\cap\mathcal{V} \,\}\).
+
+At each layer and head, the kernel first scores query \(t\) against the visible
+text keys in the prompt and generated text, so \(m_{tj}\) covers text
+scores only, and applies the BLASST decision to each text tile. Let
+\(R_{\ell h}(t)\) be the earlier text positions in the tiles it keeps that had
+visual keys to attend to. The candidate visual tiles are the union of their histories:
 \[
     \mathcal{J}_{\ell h}(t)
     = \bigcup_{i\in R_{\ell h}(t)} H_{\ell h}(i).
 \]
-The current position is excluded from the lookup because its association
-has yet to be recorded.
 
-\begin{figure}[!htb]
-  \centering
-  \setlength{\abovecaptionskip}{4pt}
-  \includestandalone[width=\linewidth]{decode}
-  \caption{\emph{Decode.} Text tiles with $r_j=\exp(\widetilde m^{\mathrm{text}}_j-m^{\mathrm{text}}_j)\geq 0.30$ contribute both rows.
-  Only \emph{your} links to C, so skipping \emph{is your} leaves A, B and D
-  to load. All tiles remain cached.}
-  \label{fig:decode-gate}
-\end{figure}
+% \begin{figure}[!htb]
+%   \centering
+%   \setlength{\abovecaptionskip}{4pt}
+%   \includestandalone[width=\linewidth]{decode}
+%   \caption{\emph{Decode.} Text tiles with $r_j=\exp(\widetilde m_{tj}-m_{tj})\geq 0.30$ contribute both rows.
+%   Only \emph{your} links to C, so skipping \emph{is your} leaves A, B and D
+%   to load. All tiles remain cached.}
+%   \label{fig:decode-gate}
+% \end{figure}
 
-When history is available, the kernel loads and scores visible visual keys
-only in \(\mathcal{J}_{\ell h}(t)\). It normalizes the retained text scores
-and selected visual scores together using online softmax. An empty union
-with available history selects no visual tiles. When no retained text
-position has visual history, the head instead scores all visible visual
-keys and applies the BLASST cutoff to their tiles using a joint running
-maximum over text and visual scores. Text tiles continue to follow the
-text-only selection rule.
+The kernel then loads and scores visual keys only in
+\(\mathcal{J}_{\ell h}(t)\), which may be empty, and combines them with the kept
+text tiles in one online softmax. If \(R_{\ell h}(t)\) is empty, no history is
+available, and the head instead scores all visible visual keys and applies the
+BLASST decision to their tiles with a running maximum over text and visual scores.
 
-After each step, the kernel records the visual tiles that supplied scores
-to the current query and updates its visibility flag. These associations
-let later decode queries use both prompt text and generated text as
-history. Visual KV entries remain available throughout decoding, so a
-visual tile omitted at one step can be selected at a later step.
+After each step, the kernel records the visual tiles that contributed to the
+output as \(H_{\ell h}(t)\), so later queries can use both prompt and generated
+text as history. All visual KV entries stay in the cache, and a tile omitted at
+one step can be selected at a later one.
 
 \section{Experiments}
 
@@ -372,9 +368,7 @@ generation with exactly 16 new tokens per prompt.
 We report each task's native answer score from \texttt{lmms-eval},
 including the sum of the perception and cognition scores for MME.
 The accuracy panel compares original BLASST, our guided method,
-and a matched-budget random control. The seed 7 run also includes a
-PyTorch implementation of the guided policy for comparison with the Triton
-implementation. All arms evaluate the same tokenized prompts.
+and a matched-budget random control. All arms evaluate the same tokenized prompts.
 
 For latency, we compare fused ModelOpt BLASST against guided
 Triton using paired prompts, one warm-up per arm per prompt, and
@@ -410,14 +404,13 @@ each program derives its own rows of \(\pi_{\ell}\) inside the launch: it
 counts the eligible rows, then scans the visual mask and the previous
 layer's votes to find the prompt positions of its \(128\) slots. This
 avoids a separate sorting launch. Query tiles with an eligible row skip
-visual-only key tiles that no eligible row in the tile can attend to, and
-mask the remaining gated pairs after scoring. Fully gated query tiles
+visual-only key tiles that no eligible row in the tile can attend to. Fully gated query tiles
 gather text keys through a packed index list built once per prompt.
 Votes are combined across programs with an atomic OR, and the visual tiles
 linked to each text position are stored as one 64-bit mask per layer and
 head. The mask width limits the kernels to \(64\) key tiles, or \(8{,}192\)
 prompt and decode positions. We count complete
-query--key tiles bypassed separately from masked visual pairs.
+query--key tiles bypassed separately from the visual pairs removed by the gate.
 
 In decode, one program handles one head. It first streams through the text
 keys. The test for a text tile depends only on that tile and the tiles
@@ -453,19 +446,18 @@ default operating point
 
 \paragraph{Work removed before scoring.}
 Table~\ref{tab:guided-sparsity} reports four sparsity levels, from the
-logical mask down to the work the kernel actually skips. Pooled over
+logical gate down to the work the kernel actually skips. Pooled over
 tasks, the prefill gate suppresses vision-to-vision updates for
 \(93.81\%\) of eligible visual query rows (every layer except the first),
-which masks \(91.99\%\) of causal vision-to-vision pairs. Only part of
-this logical sparsity removes complete tiles. Query tiles with at least
-one eligible visual row still need a query--key product, and gated rows
-still attend to text. The kernel therefore bypasses
+which removes \(91.99\%\) of causal vision-to-vision pairs. Only part of
+this logical sparsity removes complete tiles. Text rows and eligible visual
+rows still need their query--key products, and gated rows still attend to text. The kernel therefore bypasses
 \(49.32\%\) of \emph{all} causal prefill tiles, with text tiles in the
 denominator. The rate varies widely across tasks. It is highest on VizWiz and MME
 (\(60.83\%\) and \(55.32\%\)) and lowest on MMBench (\(7.72\%\)). Regrouping
-accounts for most of this saving. Our earlier kernels, which tiled rows in
-prompt order, bypassed \(8.58\%\) of prefill tiles on the same prompts at a
-similar row gating rate. During decoding, the
+accounts for most of this saving. When we tiled rows in prompt order, a
+similar row gating rate bypassed only \(8.58\%\) of prefill tiles on the same
+prompts. During decoding, the
 gate leaves \(41.38\%\) of visible visual keys unscored and never loads
 \(41.31\%\) of visual key tiles. Original BLASST bypasses none of this
 work, because it computes every tile's scores before it decides to skip.
@@ -499,7 +491,7 @@ work are saved per tile, not per key.
         & \multicolumn{2}{c}{Keys unscored}
         & \multicolumn{2}{c}{Tiles not loaded} \\
         \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(lr){8-9}
-        Task & \multicolumn{1}{c}{gated} & \multicolumn{1}{c}{masked}
+        Task & \multicolumn{1}{c}{gated} & \multicolumn{1}{c}{removed}
         & Ours & Rand. & Ours & Rand. & Ours & Rand. \\
         \midrule
         MME       & 95.49 & 93.05 & 55.32 & 55.29 & 48.92 & 50.14 & \textbf{49.12} & 35.90 \\
@@ -517,7 +509,7 @@ work are saved per tile, not per key.
     \caption{Attention work removed by the visual gate (\%), against a
     random control matched in gated visual rows and unscored visual keys.
     Rows gated are identical for both arms by construction, and random
-    masks V--V pairs within \(0.8\) points of ours. Denominators: eligible visual query rows,
+    removes V--V pairs within \(0.8\) points of ours. Denominators: eligible visual query rows,
     causal vision-to-vision pairs, \emph{all} causal prefill tiles, and
     visible visual decode keys and tiles. Pooled rates divide summed skipped
     counts by summed eligible counts. Bold marks the arm that bypasses more
@@ -706,18 +698,6 @@ higher at \(21\), by \(0.85\) points on average. At \((0.9,0.9)\), the
     marks the better gated arm.}
     \label{tab:ablation-signal}
 \end{table}
-
-\paragraph{Implementation: PyTorch reference versus Triton.}
-The PyTorch reference and the Triton kernels implement the same gating
-policy. In the seed 7 run, they gate \(93.43\%\) versus \(93.81\%\) of visual
-rows and leave \(40.55\%\) versus \(41.38\%\) of decode visual keys unscored.
-They retain \(85.0\%\) and \(86.7\%\) of BLASST's score, and their
-answers differ on a few prompts per task.
-Small numerical differences in the online-softmax accumulation can flip
-a threshold decision, and the flip then propagates through later layers.
-Row regrouping in the Triton kernel also changes which rows share a BLASST
-tile. Neither implementation dominates the other. PyTorch scores higher on
-three tasks, Triton on two, and they tie on three.
 
 \paragraph{Threshold sensitivity.}
 Table~\ref{tab:threshold-sweep} varies \(\lambda_{\mathrm{pre}}\) and
