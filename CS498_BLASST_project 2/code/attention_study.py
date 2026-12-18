@@ -287,8 +287,6 @@ def _default_output(args, manifest_sha256):
             parts.append("compact")
         if options.get("compact_megakernel"):
             parts.append("compactmega")
-        if options.get("prefetch"):
-            parts.append("prefetch")
         if args.latency_tokens is not None:
             parts.extend((f"timed{args.latency_tokens}", args.latency_baseline))
         if args.latency_only:

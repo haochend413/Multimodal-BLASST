@@ -38,14 +38,12 @@ def add_guided_kernel_arguments(parser):
                          help="pack gated visual rows together and score them against text keys only")
     prefill.add_argument("--guided-compact-megakernel", action="store_true", default=SUPPRESS,
                          help="compact prefill with row ordering inside its single Triton launch")
-    parser.add_argument("--guided-prefetch", action="store_true", default=SUPPRESS,
-                        help="load V for every scored compact-prefill tile so Triton can prefetch K and V")
 
 
 def guided_kernel_options(args):
     settings = vars(args)
     return {key: settings[f"guided_{key}"] for key in ("autotune", "exp2", "kv_splits", "megakernel", "compact_prefill",
-                                    "compact_megakernel", "prefetch")
+                                    "compact_megakernel")
             if f"guided_{key}" in settings}
 
 

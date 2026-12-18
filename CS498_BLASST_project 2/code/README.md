@@ -618,7 +618,7 @@ on each prompt to keep Triton compilation outside the measured interval.
 The Triton path supports batch-one FP16/BF16, head sizes 64 and 128, and up
 to 8,192 prompt plus decode-cache positions.
 
-The two runners accept seven tuning options with `--guided-backend triton`.
+The two runners accept six tuning options with `--guided-backend triton`.
 
 - `--guided-autotune` selects warp counts and pipeline stages at the existing
   128-token tile geometry. The per-prompt warmup runs the tuning trials. Set
@@ -641,9 +641,6 @@ The two runners accept seven tuning options with `--guided-backend triton`.
 - `--guided-compact-megakernel` applies the same regrouping in one prefill
   launch per layer. Each program derives its own rows from the votes. Combine
   it with `--guided-megakernel` for one launch per layer in both phases.
-- `--guided-prefetch` modifies either compact mode. It loads V for every scored
-  tile and zeroes the weights of tiles BLASST skips. Results and skip decisions
-  stay the same, and Triton can then prefetch the next tile's K and V.
 
 For accuracy and skip verification, omit `--time-modelopt` and keep
 `--binary-mask-study --combined-only --guided-backend triton`. This evaluates

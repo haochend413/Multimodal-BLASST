@@ -140,40 +140,22 @@ def _regrouped_rows(Visual, Previous, slot, lane, N, B: tl.constexpr):
         present = position < N
         gated = tl.load(Visual + position, present, 0) & (tl.load(Previous + position, present, 0) == 0)
         active = (present & ~gated).to(tl.int32)
-        after = before + tl.sum(active, 0)
-        size = tl.sum(present.to(tl.int32), 0)
-        first = tl.where(is_active, before, tile * B - before)
-        final = tl.where(is_active, after, tile * B + size - after)
-        inside = (target >= first) & (target < final)
-        if tl.max(inside.to(tl.int32), 0) != 0:
-            through = before + tl.cumsum(active, 0)
-            count = tl.where(is_active[:, None], through[None, :], (position + 1 - through)[None, :])
-            row += tl.sum((present[None, :] & (count <= target[:, None])).to(tl.int32), 1)
-        else:
-            row += tl.where(target >= final, size, 0)
-        before = after
+        through = before + tl.cumsum(active, 0)
+        count = tl.where(is_active[:, None], through[None, :], (position + 1 - through)[None, :])
+        row += tl.sum((present[None, :] & (count <= target[:, None])).to(tl.int32), 1)
+        before += tl.sum(active, 0)
     return row
 
 
 @triton.jit
 def _prefill_step(scores, V, vs, col, col_valid, dims, maximum, numerator, denominator,
-                  LOG_LAMBDA, EXP2: tl.constexpr, PREFETCH: tl.constexpr):
+                  LOG_LAMBDA, EXP2: tl.constexpr):
     """Apply the BLASST test to one scored tile and fold kept values into the softmax."""
     local_max = tl.max(scores, 1)
     updated_max = tl.maximum(maximum, local_max)
     safe_max = tl.where(updated_max == float("-inf"), 0.0, updated_max)
     keep = (local_max > float("-inf")) & (local_max - safe_max >= LOG_LAMBDA)
-    keep_tile = tl.max(keep.to(tl.int32), 0) != 0
-    if PREFETCH:
-        # Triton cannot pipeline a loop that branches around a matmul. Zeroing a
-        # skipped tile's weights gives the same result and lets K and V prefetch.
-        # A skipped tile never raises the running max, so alpha is one for it.
-        p = tl.where(keep_tile, _exp(scores - safe_max[:, None], EXP2), 0.0)
-        alpha = _exp(maximum - safe_max, EXP2)
-        v = tl.load(V + col[:, None] * vs + dims[None, :], col_valid[:, None], 0)
-        numerator = tl.dot(p.to(v.dtype), v, numerator * alpha[:, None])
-        denominator = denominator * alpha + tl.sum(p, 1)
-    elif keep_tile:
+    if tl.max(keep.to(tl.int32), 0) != 0:
         p = _exp(scores - safe_max[:, None], EXP2)
         alpha = _exp(maximum - safe_max, EXP2)
         v = tl.load(V + col[:, None] * vs + dims[None, :], col_valid[:, None], 0)
@@ -187,8 +169,7 @@ def _prefill_compact(Q, K, V, Out, Visual, Kinds, Order, TextKeys, Previous, Vot
                      N, TEXT, qh, qs, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN,
                      MASK_SCALE: tl.constexpr, HEADS: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
                      CAPACITY: tl.constexpr, MASK_KIND: tl.constexpr, B: tl.constexpr, AUDIT: tl.constexpr,
-                     REPLAY: tl.constexpr, EXP2: tl.constexpr, INLINE_ORDER: tl.constexpr,
-                     PREFETCH: tl.constexpr):
+                     REPLAY: tl.constexpr, EXP2: tl.constexpr, INLINE_ORDER: tl.constexpr):
     """Run prefill on query tiles regrouped by the gate. All masks use original positions."""
     head = tl.program_id(0)
     q_tile = tl.program_id(1)
@@ -220,61 +201,57 @@ def _prefill_compact(Q, K, V, Out, Visual, Kinds, Order, TextKeys, Previous, Vot
         # Key tiles keep their prompt order, so votes and packed links are unchanged.
         for tile in range(last // B + 1):
             kind = tl.load(Kinds + tile)
-            col = tile * B + lane
-            k_visual = tl.load(Visual + col, col < N, 0)
-            allowed = valid[:, None] & (col[None, :] < N) & (col[None, :] <= row[:, None])
-            allowed &= ~(dropped[:, None] & k_visual[None, :])
-            k = tl.load(K + dims[:, None] + col[None, :] * ks, col[None, :] < N, 0)
-            scores = tl.dot(q, k) * SCALE
-            if MASK_KIND != 0:
-                mask = tl.load(Mask + row[:, None] * mq + col[None, :] * mk,
-                               valid[:, None] & (col[None, :] < N), 0)
-                if MASK_KIND == 1:
-                    allowed &= mask
-                else:
-                    allowed &= mask > MASK_MIN
-                    scores += mask.to(tl.float32) * MASK_SCALE
-            scores = tl.where(allowed, scores, float("-inf"))
-            maximum, safe_max, numerator, denominator = _prefill_step(
-                scores, V, vs, col, col < N, dims, maximum, numerator, denominator, LOG_LAMBDA, EXP2,
-                PREFETCH)
-            if has_text & (kind != 0):
-                text_to_visual = q_text[:, None] & k_visual[None, :] & (scores > float("-inf"))
-                retains_key = text_to_visual & (scores - safe_max[:, None] >= LOG_LAMBDA)
-                if not REPLAY:
-                    # Every writer stores the same value, so no atomic is needed.
-                    key_vote = tl.max(retains_key.to(tl.int32), 0)
-                    tl.store(Votes + col, 1, (col < N) & (key_vote != 0))
-                history |= tl.where(tl.max(retains_key.to(tl.int32), 1) != 0,
-                                    tl.full((), 1, tl.uint64) << tile, 0)
-                seen |= tl.max(text_to_visual.to(tl.int32), 1) != 0
-            if AUDIT:
-                computed += 1
+            if (kind != 2) | (tile * B <= last_active):
+                col = tile * B + lane
+                k_visual = tl.load(Visual + col, col < N, 0)
+                allowed = valid[:, None] & (col[None, :] < N) & (col[None, :] <= row[:, None])
+                allowed &= ~(dropped[:, None] & k_visual[None, :])
+                k = tl.load(K + dims[:, None] + col[None, :] * ks, col[None, :] < N, 0)
+                scores = tl.dot(q, k) * SCALE
+                if MASK_KIND != 0:
+                    mask = tl.load(Mask + row[:, None] * mq + col[None, :] * mk,
+                                   valid[:, None] & (col[None, :] < N), 0)
+                    if MASK_KIND == 1:
+                        allowed &= mask
+                    else:
+                        allowed &= mask > MASK_MIN
+                        scores += mask.to(tl.float32) * MASK_SCALE
+                scores = tl.where(allowed, scores, float("-inf"))
+                maximum, safe_max, numerator, denominator = _prefill_step(
+                    scores, V, vs, col, col < N, dims, maximum, numerator, denominator, LOG_LAMBDA, EXP2)
+                if has_text & (kind != 0):
+                    text_to_visual = q_text[:, None] & k_visual[None, :] & (scores > float("-inf"))
+                    retains_key = text_to_visual & (scores - safe_max[:, None] >= LOG_LAMBDA)
+                    if not REPLAY:
+                        key_vote = tl.max(retains_key.to(tl.int32), 0)
+                        tl.atomic_or(Votes + col, 1, (col < N) & (key_vote != 0), sem="relaxed")
+                    history |= tl.where(tl.max(retains_key.to(tl.int32), 1) != 0,
+                                        tl.full((), 1, tl.uint64) << tile, 0)
+                    seen |= tl.max(text_to_visual.to(tl.int32), 1) != 0
+                if AUDIT:
+                    computed += 1
     else:
         # Every row is gated, so only the packed list of text keys is needed.
-        text_tiles = tl.full((), 0, tl.int32)
         for tile in range(tl.cdiv(TEXT, B)):
-            text_tiles += (tl.load(TextKeys + tile * B) <= last).to(tl.int32)
-        for tile in range(text_tiles):
-            present = tile * B + lane < TEXT
-            col = tl.load(TextKeys + tile * B + lane, present, 0)
-            allowed = valid[:, None] & present[None, :] & (col[None, :] <= row[:, None])
-            k = tl.load(K + dims[:, None] + col[None, :] * ks, present[None, :], 0)
-            scores = tl.dot(q, k) * SCALE
-            if MASK_KIND != 0:
-                mask = tl.load(Mask + row[:, None] * mq + col[None, :] * mk,
-                               valid[:, None] & present[None, :], 0)
-                if MASK_KIND == 1:
-                    allowed &= mask
-                else:
-                    allowed &= mask > MASK_MIN
-                    scores += mask.to(tl.float32) * MASK_SCALE
-            scores = tl.where(allowed, scores, float("-inf"))
-            maximum, safe_max, numerator, denominator = _prefill_step(
-                scores, V, vs, col, present, dims, maximum, numerator, denominator, LOG_LAMBDA, EXP2,
-                PREFETCH)
-            if AUDIT:
-                computed += 1
+            if tl.load(TextKeys + tile * B) <= last:
+                present = tile * B + lane < TEXT
+                col = tl.load(TextKeys + tile * B + lane, present, 0)
+                allowed = valid[:, None] & present[None, :] & (col[None, :] <= row[:, None])
+                k = tl.load(K + dims[:, None] + col[None, :] * ks, present[None, :], 0)
+                scores = tl.dot(q, k) * SCALE
+                if MASK_KIND != 0:
+                    mask = tl.load(Mask + row[:, None] * mq + col[None, :] * mk,
+                                   valid[:, None] & present[None, :], 0)
+                    if MASK_KIND == 1:
+                        allowed &= mask
+                    else:
+                        allowed &= mask > MASK_MIN
+                        scores += mask.to(tl.float32) * MASK_SCALE
+                scores = tl.where(allowed, scores, float("-inf"))
+                maximum, safe_max, numerator, denominator = _prefill_step(
+                    scores, V, vs, col, present, dims, maximum, numerator, denominator, LOG_LAMBDA, EXP2)
+                if AUDIT:
+                    computed += 1
     result = numerator / tl.where(denominator > 0, denominator, 1.0)[:, None]
     tl.store(Out + (row[:, None] * HEADS + head) * D + dims[None, :], result, valid[:, None])
     tl.store(Links + head * CAPACITY + row, history, valid)
@@ -596,7 +573,7 @@ _prefill_tuned = triton.autotune(
     reset_to_zero=["Votes"],
 )(_prefill)
 _prefill_compact_tuned = triton.autotune(
-    _PIPELINE_CONFIGS, key=["CAPACITY", "D", "GROUP", "MASK_KIND", "AUDIT", "REPLAY", "EXP2", "INLINE_ORDER", "PREFETCH"],
+    _PIPELINE_CONFIGS, key=["CAPACITY", "D", "GROUP", "MASK_KIND", "AUDIT", "REPLAY", "EXP2", "INLINE_ORDER"],
     reset_to_zero=["Votes"],
 )(_prefill_compact)
 _decode_text_tuned = triton.autotune(
@@ -630,7 +607,7 @@ class TritonGuidedAttention:
     def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
                  *, audit=False, prefill_replay=None, decode_replay=None,
                  autotune=False, exp2=False, kv_splits=1, megakernel=False,
-                 compact_prefill=False, compact_megakernel=False, prefetch=False):
+                 compact_prefill=False, compact_megakernel=False):
         self.visual = visual
         self.prompt = len(visual)
         self.max_length = self.prompt + decode_tokens - 1
@@ -651,9 +628,6 @@ class TritonGuidedAttention:
         self.megakernel = megakernel
         self.compact_prefill = compact_prefill or compact_megakernel
         self.compact_megakernel = compact_megakernel
-        if prefetch and not self.compact_prefill:
-            raise ValueError("prefill prefetching requires compact prefill")
-        self.prefetch = prefetch
         self.audit = audit
         self.prefill_replay = prefill_replay
         self.decode_replay = decode_replay
@@ -802,7 +776,7 @@ class TritonGuidedAttention:
                     _row_order[(1,)](self.visual_gpu, previous, row_order, n,
                                      triton.next_power_of_2(max(TILE, n)), num_warps=8)
                 kernel = _prefill_compact_tuned if self.autotune else _prefill_compact
-                schedule = {} if self.autotune else {"num_warps": 8, "num_stages": 2}
+                schedule = {} if self.autotune else {"num_warps": 8}
                 kernel[(heads, triton.cdiv(n, TILE))](
                     query, key, value, out, self.visual_gpu, self.kinds, row_order, self.text_keys,
                     previous, self.votes[layer + 1], self.links[layer], self.seen[layer], mask,
@@ -810,7 +784,7 @@ class TritonGuidedAttention:
                     *query.stride()[1:3], *key.stride()[1:3], *value.stride()[1:3], mh, mq, mk,
                     score_scale, self.lambdas[0], mask_min, self.score_scale, heads, group, dim, self.capacity,
                     mask_kind, TILE, self.audit, self.prefill_replay is not None, self.exp2,
-                    self.compact_megakernel, self.prefetch, **schedule,
+                    self.compact_megakernel, **schedule,
                 )
                 self.lengths[layer] = n
                 return out
