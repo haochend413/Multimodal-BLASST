@@ -183,3 +183,76 @@ def test_whole_tile_gate_matches_query_replay_and_decode_history(monkeypatch, kv
     assert trace["tv_guided_vv"]["triton_prefill_half_height_qk_tiles"] == 2 * heads
     assert trace["tv_guided_vv"]["vt_pairs_bypassed"] > 0
     assert trace["decode_budgets"].steps == ref_budgets.steps
+
+
+@pytest.mark.parametrize("mask_kind", ["none", "bool"])
+@pytest.mark.parametrize("autotune", [False, True])
+def test_tile_votes_match_per_pair_counting(monkeypatch, mask_kind, autotune):
+    """Votes taken from decode history equal counting every text-to-visual tile pair."""
+    triton = pytest.importorskip("triton")
+    interpreter = triton.knobs.runtime.interpret
+    if not interpreter and not torch.cuda.is_available():
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+    if interpreter and autotune:
+        pytest.skip("autotuning requires CUDA")
+    import triton_guided as kernels
+
+    tile, n, layers, heads, dim, fraction, lam = 32, 300, 3, 4, 64, .8, .9
+    monkeypatch.setattr(kernels, "TILE", tile)
+    device = "cpu" if interpreter else "cuda"
+    dtype = torch.float16
+    # Text, a long image, a short label, a second image, then a partial last tile.
+    visual = torch.zeros(n, dtype=torch.bool)
+    visual[20:150] = True
+    visual[158:285] = True
+    generator = torch.Generator().manual_seed(3)
+    q, k, v = (torch.randn((1, n, heads, dim), generator=generator).to(device, dtype).transpose(1, 2)
+               for _ in range(3))
+    allowed = torch.ones(n, n, dtype=torch.bool).tril()
+    mask = None
+    if mask_kind == "bool":
+        allowed[:, 64:96] = False
+        mask = allowed[None, None].to(device)
+    hook = kernels.TritonGuidedAttention(visual, layers, 2, lam, lam, tile_vote_fraction=fraction, autotune=autotune)
+
+    position = torch.arange(n)
+    key_tile = position // tile
+    tiles = int(key_tile[-1]) + 1
+    raw = (q[0].float() @ k[0].float().transpose(-1, -2)).cpu() / dim ** .5
+    previous = None
+    for layer in range(layers):
+        out = hook(layer=layer, phase="prefill", query=q, key=k, value=v, attention_mask=mask,
+                   scaling=dim ** -.5)
+        dropped = torch.zeros(n, dtype=torch.bool)
+        if previous is not None:
+            votes, eligible = previous
+            dropped = visual & ((eligible > 0) & (votes < fraction * eligible))[key_tile]
+        scores = raw.masked_fill(~(allowed & ~dropped[:, None]), -math.inf)
+        votes, eligible = torch.zeros(tiles, dtype=torch.int32), torch.zeros(tiles, dtype=torch.int32)
+        maximum = torch.full((heads, n), -math.inf)
+        expected, total = torch.zeros(heads, n, dim), torch.zeros(heads, n)
+        for column in range(tiles):
+            keys = key_tile == column
+            block = scores[:, :, keys]
+            local = block.amax(-1)
+            updated = torch.maximum(maximum, local)
+            pairs = (~visual)[:, None] & visual[keys] & (block > -math.inf)
+            kept = pairs & (block - updated[..., None] >= math.log(lam))
+            row_keeps = (local > -math.inf) & (local - updated >= math.log(lam))
+            for row_tile in range(tiles):
+                rows = key_tile == row_tile
+                votes[column] += kept[:, rows].flatten(1).any(1).sum()
+                eligible[column] += pairs[:, rows].flatten(1).any(1).sum()
+                # BLASST drops a tile only when every query row fails its cutoff.
+                weights = block[:, rows].double().exp() * row_keeps[:, rows].any(1)[:, None, None]
+                expected[:, rows] += (weights @ v[0, :, keys.to(device)].double().cpu()).float()
+                total[:, rows] += weights.sum(-1).float()
+            maximum = updated
+        actual_votes, actual_eligible = (item.cpu() for item in hook.tile_votes(layer))
+        assert torch.equal(actual_votes, votes)
+        assert torch.equal(actual_eligible, eligible)
+        expected /= torch.where(total > 0, total, 1.)[..., None]
+        torch.testing.assert_close(out[0].transpose(0, 1).float().cpu(), expected, atol=.02, rtol=.02)
+        previous = votes, eligible
+    assert 0 < votes.sum() < eligible.sum()
+    assert dropped.any()

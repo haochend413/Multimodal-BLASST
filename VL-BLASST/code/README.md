@@ -328,6 +328,11 @@ entering the KV loop. Mixed tiles run only their remaining text queries,
 using a half-height tensor-core block when those queries fit. The model
 still computes QKV projections, and all positions remain in the KV cache.
 
+To keep the gate cheap, each query tile reads its votes off the link history it
+already stores for decode and writes them once. Eligible counts depend only on
+the prompt layout, so they are computed once per prompt unless an attention mask
+is supplied. Causal and per-position checks run only on tiles that need them.
+
 Decode unions packed tile history and consults individual positions when only
 some of a text tile's history is visible. The accuracy report includes the
 Triton row gate and a random control matched on tile geometry and decode key

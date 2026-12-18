@@ -32,6 +32,73 @@ def _exp(value, EXP2: tl.constexpr):
 
 
 @triton.jit
+def _prefill_tile(K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
+                  maximum, denominator, numerator, history, seen, kind, tile, kv_head, head, has_text,
+                  N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN,
+                  MASK_SCALE: tl.constexpr, PROMPT_TILES: tl.constexpr, TILE_GATE: tl.constexpr,
+                  D: tl.constexpr, MASK_KIND: tl.constexpr, B: tl.constexpr, REPLAY: tl.constexpr,
+                  EXP2: tl.constexpr, DIAGONAL: tl.constexpr):
+    """Add one K/V tile to the running softmax. Earlier tiles are always full and causal."""
+    col = tile * B + tl.arange(0, B)
+    dims = tl.arange(0, D)
+    k_ptrs = K + kv_head * kh + dims[:, None] + col[None, :] * ks
+    if DIAGONAL:
+        k = tl.load(k_ptrs, col[None, :] < N, 0)
+        allowed = query_allowed[:, None] & (col[None, :] < N) & (col[None, :] <= row[:, None])
+    else:
+        k = tl.load(k_ptrs)
+        allowed = query_allowed[:, None]
+    if not TILE_GATE:
+        k_visual = tl.load(Visual + col, col < N, 0)
+        allowed = allowed & ~(dropped[:, None] & k_visual[None, :])
+    scores = tl.dot(q, k) * SCALE
+    if MASK_KIND != 0:
+        mask = tl.load(Mask + head * mh + row[:, None] * mq + col[None, :] * mk,
+                       (row[:, None] < N) & (col[None, :] < N), 0)
+        if MASK_KIND == 1:
+            allowed = allowed & mask
+        else:
+            allowed = allowed & (mask > MASK_MIN)
+            scores += mask.to(tl.float32) * MASK_SCALE
+    scores = tl.where(allowed, scores, float("-inf"))
+    local_max = tl.max(scores, 1)
+    updated_max = tl.maximum(maximum, local_max)
+    safe_max = tl.where(updated_max == float("-inf"), 0.0, updated_max)
+    if has_text & (kind != 0):
+        if TILE_GATE:
+            # Only tiles mixing text and images need the per-position lookup.
+            k_visual = tl.load(Visual + col, (col < N) & (kind == 1), 0) | (kind == 2)
+        text_to_visual = q_text[:, None] & k_visual[None, :] & (scores > float("-inf"))
+        retains_key = text_to_visual & (scores - safe_max[:, None] >= LOG_LAMBDA)
+        if not REPLAY:
+            if TILE_GATE:
+                # Votes come from history after the loop. Eligibility is known before
+                # launch unless an attention mask can hide text-to-visual pairs.
+                if MASK_KIND != 0:
+                    eligible = tl.sum(tl.sum(text_to_visual.to(tl.int32), 1), 0) > 0
+                    tl.atomic_add(Votes + PROMPT_TILES + tile, 1, eligible, sem="relaxed")
+            else:
+                key_vote = tl.max(retains_key.to(tl.int32), 0)
+                tl.atomic_or(Votes + col, 1, (col < N) & (key_vote != 0), sem="relaxed")
+        history |= tl.where(tl.max(retains_key.to(tl.int32), 1) != 0,
+                            tl.full((), 1, tl.uint64) << tile, 0)
+        seen |= tl.max(text_to_visual.to(tl.int32), 1) != 0
+    # BLASST keeps this key tile when any active query row passes the cutoff.
+    keep = (local_max > float("-inf")) & (local_max - safe_max >= LOG_LAMBDA)
+    if tl.max(keep.to(tl.int32), 0) != 0:
+        p = _exp(scores - safe_max[:, None], EXP2)
+        alpha = _exp(maximum - safe_max, EXP2)
+        v_ptrs = V + kv_head * vh + col[:, None] * vs + dims[None, :]
+        if DIAGONAL:
+            v = tl.load(v_ptrs, col[:, None] < N, 0)
+        else:
+            v = tl.load(v_ptrs)
+        numerator = tl.dot(p.to(v.dtype), v, numerator * alpha[:, None])
+        denominator = denominator * alpha + tl.sum(p, 1)
+    return updated_max, denominator, numerator, history, seen
+
+
+@triton.jit
 def _prefill_rows(Q, K, V, Out, Visual, Kinds, Votes, Links, Seen, TileLinks, TileSeen, Mask, Audit,
                   row, q_visual, dropped, active, head, q_tile, has_text,
                   N, qh, qs, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN,
@@ -40,7 +107,6 @@ def _prefill_rows(Q, K, V, Out, Visual, Kinds, Votes, Links, Seen, TileLinks, Ti
                   CAPACITY: tl.constexpr, MASK_KIND: tl.constexpr, B: tl.constexpr, Q_SIZE: tl.constexpr,
                   AUDIT: tl.constexpr, REPLAY: tl.constexpr, EXP2: tl.constexpr):
     kv_head = head // GROUP
-    lane = tl.arange(0, B)
     dims = tl.arange(0, D)
     q_text = ~q_visual & (row < N)
     has_kept_row = True
@@ -59,55 +125,43 @@ def _prefill_rows(Q, K, V, Out, Visual, Kinds, Votes, Links, Seen, TileLinks, Ti
             query_allowed &= dropped == 0
         q = tl.load(Q + head * qh + row[:, None] * qs + dims[None, :], query_allowed[:, None], 0)
         # As in ModelOpt, retain Q on chip and update the softmax as each K/V tile streams past.
-        for tile in range(q_tile + 1):
+        for tile in range(q_tile):
             kind = tl.load(Kinds + tile)
-            # Our gate can reject the entire tile before K is loaded or QK is issued.
+            if TILE_GATE:
+                maximum, denominator, numerator, history, seen = _prefill_tile(
+                    K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
+                    maximum, denominator, numerator, history, seen, kind, tile, kv_head, head, has_text,
+                    N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE, PROMPT_TILES,
+                    TILE_GATE, D, MASK_KIND, B, REPLAY, EXP2, False,
+                )
+            else:
+                # Our gate can reject the entire tile before K is loaded or QK is issued.
+                if has_kept_row | (kind != 2):
+                    maximum, denominator, numerator, history, seen = _prefill_tile(
+                        K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
+                        maximum, denominator, numerator, history, seen, kind, tile, kv_head, head, has_text,
+                        N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE, PROMPT_TILES,
+                        TILE_GATE, D, MASK_KIND, B, REPLAY, EXP2, False,
+                    )
+                elif AUDIT:
+                    bypassed += 1
+        # Only the last tile needs causal and end-of-prompt checks.
+        kind = tl.load(Kinds + q_tile)
+        if TILE_GATE:
+            maximum, denominator, numerator, history, seen = _prefill_tile(
+                K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
+                maximum, denominator, numerator, history, seen, kind, q_tile, kv_head, head, has_text,
+                N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE, PROMPT_TILES,
+                TILE_GATE, D, MASK_KIND, B, REPLAY, EXP2, True,
+            )
+        else:
             if has_kept_row | (kind != 2):
-                col = tile * B + lane
-                k_visual = tl.load(Visual + col, col < N, 0)
-                allowed = (row[:, None] < N) & (col[None, :] < N) & (col[None, :] <= row[:, None])
-                if TILE_GATE:
-                    allowed &= query_allowed[:, None]
-                else:
-                    allowed &= ~(dropped[:, None] & k_visual[None, :])
-                k = tl.load(K + kv_head * kh + dims[:, None] + col[None, :] * ks, col[None, :] < N, 0)
-                scores = tl.dot(q, k) * SCALE
-                if MASK_KIND != 0:
-                    mask = tl.load(Mask + head * mh + row[:, None] * mq + col[None, :] * mk,
-                                   (row[:, None] < N) & (col[None, :] < N), 0)
-                    if MASK_KIND == 1:
-                        allowed &= mask
-                    else:
-                        allowed &= mask > MASK_MIN
-                        scores += mask.to(tl.float32) * MASK_SCALE
-                scores = tl.where(allowed, scores, float("-inf"))
-                local_max = tl.max(scores, 1)
-                updated_max = tl.maximum(maximum, local_max)
-                safe_max = tl.where(updated_max == float("-inf"), 0.0, updated_max)
-                if has_text & (kind != 0):
-                    text_to_visual = q_text[:, None] & k_visual[None, :] & (scores > float("-inf"))
-                    retains_key = text_to_visual & (scores - safe_max[:, None] >= LOG_LAMBDA)
-                    if not REPLAY:
-                        if TILE_GATE:
-                            voted = tl.sum(tl.sum(retains_key.to(tl.int32), 1), 0) > 0
-                            eligible = tl.sum(tl.sum(text_to_visual.to(tl.int32), 1), 0) > 0
-                            tl.atomic_add(Votes + tile, 1, voted, sem="relaxed")
-                            tl.atomic_add(Votes + PROMPT_TILES + tile, 1, eligible, sem="relaxed")
-                        else:
-                            key_vote = tl.max(retains_key.to(tl.int32), 0)
-                            tl.atomic_or(Votes + col, 1, (col < N) & (key_vote != 0), sem="relaxed")
-                    history |= tl.where(tl.max(retains_key.to(tl.int32), 1) != 0,
-                                        tl.full((), 1, tl.uint64) << tile, 0)
-                    seen |= tl.max(text_to_visual.to(tl.int32), 1) != 0
-                # BLASST keeps this key tile when any active query row passes the cutoff.
-                keep = (local_max > float("-inf")) & (local_max - safe_max >= LOG_LAMBDA)
-                if tl.max(keep.to(tl.int32), 0) != 0:
-                    p = _exp(scores - safe_max[:, None], EXP2)
-                    alpha = _exp(maximum - safe_max, EXP2)
-                    v = tl.load(V + kv_head * vh + col[:, None] * vs + dims[None, :], col[:, None] < N, 0)
-                    numerator = tl.dot(p.to(v.dtype), v, numerator * alpha[:, None])
-                    denominator = denominator * alpha + tl.sum(p, 1)
-                maximum = updated_max
+                maximum, denominator, numerator, history, seen = _prefill_tile(
+                    K, V, Visual, Votes, Mask, q, row, q_text, dropped, query_allowed,
+                    maximum, denominator, numerator, history, seen, kind, q_tile, kv_head, head, has_text,
+                    N, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE, PROMPT_TILES,
+                    TILE_GATE, D, MASK_KIND, B, REPLAY, EXP2, True,
+                )
             elif AUDIT:
                 bypassed += 1
     elif AUDIT:
@@ -118,14 +172,21 @@ def _prefill_rows(Q, K, V, Out, Visual, Kinds, Votes, Links, Seen, TileLinks, Ti
     tl.store(Seen + head * CAPACITY + row, seen, row < N)
     if TILE_GATE:
         tile_offset = head * (CAPACITY // B) + q_tile
-        tl.store(TileLinks + tile_offset, tl.reduce(history, 0, _or))
+        tile_history = tl.reduce(history, 0, _or)
+        tl.store(TileLinks + tile_offset, tile_history)
         tl.store(TileSeen + tile_offset, tl.max(seen.to(tl.int32), 0) != 0)
+        if not REPLAY:
+            # History bit t means a text row kept visual tile t: this head and query tile's vote.
+            if has_text:
+                key_tiles = tl.arange(0, CAPACITY // B)
+                voted = (tile_history & (tl.full((CAPACITY // B,), 1, tl.uint64) << key_tiles)) != 0
+                tl.atomic_add(Votes + key_tiles, 1, voted & (key_tiles < PROMPT_TILES), sem="relaxed")
     if AUDIT:
         tl.store(Audit + head * tl.num_programs(1) + q_tile, bypassed)
 
 
 @triton.jit
-def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, TileLinks, TileSeen, Mask, Audit,
+def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Eligible, Votes, Links, Seen, TileLinks, TileSeen, Mask, Audit,
              N, qh, qs, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN, MASK_SCALE: tl.constexpr,
              MIN_VOTE, PROMPT_TILES: tl.constexpr, TILE_GATE: tl.constexpr,
              HEADS: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
@@ -147,7 +208,10 @@ def _prefill(Q, K, V, Out, Visual, Kinds, Previous, Votes, Links, Seen, TileLink
                 drop_tile = tl.load(Previous + q_tile) == 0
             else:
                 votes = tl.load(Previous + q_tile)
-                eligible = tl.load(Previous + PROMPT_TILES + q_tile)
+                if MASK_KIND == 0:
+                    eligible = tl.load(Eligible + q_tile)
+                else:
+                    eligible = tl.load(Previous + PROMPT_TILES + q_tile)
                 drop_tile = (eligible > 0) & (votes.to(tl.float32) < MIN_VOTE * eligible.to(tl.float32))
             dropped = q_visual & (drop_tile != 0)
             active = has_text | ~drop_tile
@@ -417,6 +481,21 @@ def _mask_arguments(mask, query, length):
     )
 
 
+def _eligible_tile_votes(visual, heads):
+    """Count the text query tiles that causally see each visual key tile, over all heads."""
+    tiles = triton.cdiv(len(visual), TILE)
+    position = torch.arange(len(visual))
+    tile = position // TILE
+    last_text = torch.full((tiles,), -1).scatter_reduce(
+        0, tile[~visual], position[~visual], reduce="amax")
+    first_visual = torch.full((tiles,), len(visual)).scatter_reduce(
+        0, tile[visual], position[visual], reduce="amin")
+    has_text = (last_text >= 0).int()
+    later_text_tiles = has_text.sum() - has_text.cumsum(0)
+    same_tile = (last_text > first_visual).int()
+    return (heads * (first_visual < len(visual)) * (later_text_tiles + same_tile)).int()
+
+
 class TritonGuidedAttention:
     """One prompt's packed history and previous-layer visual votes."""
 
@@ -466,6 +545,7 @@ class TritonGuidedAttention:
         sizes = (self.prompt - torch.arange(len(counts)) * TILE).clamp(max=TILE)
         self.kinds = ((counts > 0).int() + (counts == sizes).int()).to(device)
         heads = query.shape[1]
+        self.eligible = _eligible_tile_votes(self.visual, heads).to(device) if self.tile_gate else self.kinds
         vote_width = 2 * self.prompt_tiles if self.tile_gate else self.prompt
         self.votes = torch.zeros((len(self.lengths) + 1, vote_width), device=device, dtype=torch.int32).unbind(0)
         if self.prefill_replay is not None:
@@ -520,12 +600,20 @@ class TritonGuidedAttention:
         self.replay_expected_counts[layer, step] = keys.sum(1)
         return self.replay_keys, fallback
 
+    def tile_votes(self, layer):
+        """Votes and eligible observations this layer recorded for each key tile."""
+        votes, eligible = self.votes[layer + 1].chunk(2)
+        return votes, eligible if self.prefill_mask_kind else self.eligible
+
     def audit_result(self):
         """Return skip counters and the exact guided budgets for the random arm."""
         drops = self.prefill_replay
         positions = self.visual_positions.tolist()
         if drops is None:
-            voted = torch.stack(self.votes[1:-1]).cpu() if len(self.lengths) > 1 else []
+            if self.tile_gate:
+                voted = [torch.cat(self.tile_votes(layer)).cpu() for layer in range(len(self.lengths) - 1)]
+            else:
+                voted = torch.stack(self.votes[1:-1]).cpu() if len(self.lengths) > 1 else []
             drops = {0: []}
             for layer, row in enumerate(voted, start=1):
                 if self.tile_gate:
@@ -610,11 +698,14 @@ class TritonGuidedAttention:
                 raise ValueError("Triton guided attention requires one full, sequential prefill")
             if layer == 0:
                 self._initialize(query)
+                self.prefill_mask_kind = mask_kind
+            elif mask_kind != self.prefill_mask_kind:
+                raise ValueError("Triton guided attention requires the same mask type in every prefill layer")
             previous = self.replay_votes[layer] if self.prefill_replay is not None else self.votes[layer]
             kernel = _prefill_tuned if self.autotune else _prefill
             schedule = {} if self.autotune else {"num_warps": 8}
             kernel[(heads, triton.cdiv(n, TILE))](
-                query, key, value, out, self.visual_gpu, self.kinds, previous, self.votes[layer + 1],
+                query, key, value, out, self.visual_gpu, self.kinds, previous, self.eligible, self.votes[layer + 1],
                 self.links[layer], self.seen[layer], self.tile_links[layer], self.tile_seen[layer],
                 mask, self.prefill_audit[layer] if self.audit else out,
                 n, *query.stride()[1:3], *key.stride()[1:3],
