@@ -9,7 +9,6 @@ triton = pytest.importorskip("triton")
 
 import triton_guided
 import triton_guided_fused
-import triton_same_layer
 from run_image_benchmarks import TritonRun
 from triton_same_layer import SameLayerTritonGuidedAttention, build_attention
 
@@ -155,7 +154,6 @@ def test_visual_tiles_follow_their_own_heads_text_votes(setup, mask_kind, exp2, 
 def test_random_control_matches_each_head_in_the_benchmark_runner(setup, monkeypatch):
     device, visual, layers = setup
     monkeypatch.setattr(triton_guided, "TritonGuidedAttention", build_attention)
-    monkeypatch.setitem(triton_same_layer.base.__dict__, "TILE", TILE)
     import blasst_attn as ba
     monkeypatch.setitem(ba.STATE, "qkv_hook", None)
     args = Namespace(comparison="combined", guided_backend="triton", tile_size=TILE, seed=7,
