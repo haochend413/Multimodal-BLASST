@@ -122,6 +122,32 @@ def _row_order(Visual, Previous, Order, N, SCAN: tl.constexpr):
 
 
 @triton.jit
+def _regrouped_rows(Visual, Previous, slot, lane, N, B: tl.constexpr):
+    """Find the prompt row for each regrouped slot, matching _row_order's output."""
+    active_total = tl.full((), 0, tl.int32)
+    for tile in range(tl.cdiv(N, B)):
+        position = tile * B + lane
+        present = position < N
+        gated = tl.load(Visual + position, present, 0) & (tl.load(Previous + position, present, 0) == 0)
+        active_total += tl.sum((present & ~gated).to(tl.int32), 0)
+    is_active = slot < active_total
+    target = tl.where(is_active, slot, slot - active_total)
+    row = tl.full((B,), 0, tl.int32)
+    before = tl.full((), 0, tl.int32)
+    # The i-th member of a group follows every position whose running group count is at most i.
+    for tile in range(tl.cdiv(N, B)):
+        position = tile * B + lane
+        present = position < N
+        gated = tl.load(Visual + position, present, 0) & (tl.load(Previous + position, present, 0) == 0)
+        active = (present & ~gated).to(tl.int32)
+        through = before + tl.cumsum(active, 0)
+        count = tl.where(is_active[:, None], through[None, :], (position + 1 - through)[None, :])
+        row += tl.sum((present[None, :] & (count <= target[:, None])).to(tl.int32), 1)
+        before += tl.sum(active, 0)
+    return row
+
+
+@triton.jit
 def _prefill_step(scores, V, vs, col, col_valid, dims, maximum, numerator, denominator,
                   LOG_LAMBDA, EXP2: tl.constexpr):
     """Apply the BLASST test to one scored tile and fold kept values into the softmax."""
@@ -143,7 +169,7 @@ def _prefill_compact(Q, K, V, Out, Visual, Kinds, Order, TextKeys, Previous, Vot
                      N, TEXT, qh, qs, kh, ks, vh, vs, mh, mq, mk, SCALE, LOG_LAMBDA, MASK_MIN,
                      MASK_SCALE: tl.constexpr, HEADS: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
                      CAPACITY: tl.constexpr, MASK_KIND: tl.constexpr, B: tl.constexpr, AUDIT: tl.constexpr,
-                     REPLAY: tl.constexpr, EXP2: tl.constexpr):
+                     REPLAY: tl.constexpr, EXP2: tl.constexpr, INLINE_ORDER: tl.constexpr):
     """Run prefill on query tiles regrouped by the gate. All masks use original positions."""
     head = tl.program_id(0)
     q_tile = tl.program_id(1)
@@ -153,7 +179,10 @@ def _prefill_compact(Q, K, V, Out, Visual, Kinds, Order, TextKeys, Previous, Vot
     lane = tl.arange(0, B)
     dims = tl.arange(0, D)
     valid = q_tile * B + lane < N
-    row = tl.load(Order + q_tile * B + lane, valid, 0)
+    if INLINE_ORDER:
+        row = tl.where(valid, _regrouped_rows(Visual, Previous, q_tile * B + lane, lane, N, B), 0)
+    else:
+        row = tl.load(Order + q_tile * B + lane, valid, 0)
     q = tl.load(Q + head * qh + row[:, None] * qs + dims[None, :], valid[:, None], 0)
     q_visual = tl.load(Visual + row, valid, 0)
     q_text = valid & ~q_visual
@@ -544,7 +573,7 @@ _prefill_tuned = triton.autotune(
     reset_to_zero=["Votes"],
 )(_prefill)
 _prefill_compact_tuned = triton.autotune(
-    _PIPELINE_CONFIGS, key=["CAPACITY", "D", "GROUP", "MASK_KIND", "AUDIT", "REPLAY", "EXP2"],
+    _PIPELINE_CONFIGS, key=["CAPACITY", "D", "GROUP", "MASK_KIND", "AUDIT", "REPLAY", "EXP2", "INLINE_ORDER"],
     reset_to_zero=["Votes"],
 )(_prefill_compact)
 _decode_text_tuned = triton.autotune(
@@ -578,7 +607,7 @@ class TritonGuidedAttention:
     def __init__(self, visual, layers, decode_tokens, prefill_lambda, decode_lambda,
                  *, audit=False, prefill_replay=None, decode_replay=None,
                  autotune=False, exp2=False, kv_splits=1, megakernel=False,
-                 compact_prefill=False):
+                 compact_prefill=False, compact_megakernel=False):
         self.visual = visual
         self.prompt = len(visual)
         self.max_length = self.prompt + decode_tokens - 1
@@ -597,7 +626,8 @@ class TritonGuidedAttention:
             raise ValueError("the decode megakernel is one launch per layer and cannot use KV splits")
         self.kv_splits = kv_splits
         self.megakernel = megakernel
-        self.compact_prefill = compact_prefill
+        self.compact_prefill = compact_prefill or compact_megakernel
+        self.compact_megakernel = compact_megakernel
         self.audit = audit
         self.prefill_replay = prefill_replay
         self.decode_replay = decode_replay
@@ -613,7 +643,8 @@ class TritonGuidedAttention:
             text_keys = (~self.visual).nonzero().flatten().int()
             self.text_count = len(text_keys)
             self.text_keys = text_keys.to(device)
-            self.row_order = torch.empty(self.prompt, device=device, dtype=torch.int32)
+            if not self.compact_megakernel:
+                self.row_order = torch.empty(self.prompt, device=device, dtype=torch.int32)
         heads = query.shape[1]
         self.votes = torch.zeros((len(self.lengths) + 1, self.prompt), device=device, dtype=torch.int32).unbind(0)
         if self.prefill_replay is not None:
@@ -739,17 +770,21 @@ class TritonGuidedAttention:
                 self._initialize(query)
             previous = self.replay_votes[layer] if self.prefill_replay is not None else self.votes[layer]
             if self.compact_prefill and layer:
-                _row_order[(1,)](self.visual_gpu, previous, self.row_order, n,
-                                 triton.next_power_of_2(max(TILE, n)), num_warps=8)
+                row_order = out
+                if not self.compact_megakernel:
+                    row_order = self.row_order
+                    _row_order[(1,)](self.visual_gpu, previous, row_order, n,
+                                     triton.next_power_of_2(max(TILE, n)), num_warps=8)
                 kernel = _prefill_compact_tuned if self.autotune else _prefill_compact
                 schedule = {} if self.autotune else {"num_warps": 8}
                 kernel[(heads, triton.cdiv(n, TILE))](
-                    query, key, value, out, self.visual_gpu, self.kinds, self.row_order, self.text_keys,
+                    query, key, value, out, self.visual_gpu, self.kinds, row_order, self.text_keys,
                     previous, self.votes[layer + 1], self.links[layer], self.seen[layer], mask,
                     self.prefill_audit[layer] if self.audit else out, n, self.text_count,
                     *query.stride()[1:3], *key.stride()[1:3], *value.stride()[1:3], mh, mq, mk,
                     score_scale, self.lambdas[0], mask_min, self.score_scale, heads, group, dim, self.capacity,
-                    mask_kind, TILE, self.audit, self.prefill_replay is not None, self.exp2, **schedule,
+                    mask_kind, TILE, self.audit, self.prefill_replay is not None, self.exp2,
+                    self.compact_megakernel, **schedule,
                 )
                 self.lengths[layer] = n
                 return out

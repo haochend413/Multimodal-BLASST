@@ -618,7 +618,7 @@ on each prompt to keep Triton compilation outside the measured interval.
 The Triton path supports batch-one FP16/BF16, head sizes 64 and 128, and up
 to 8,192 prompt plus decode-cache positions.
 
-The two runners accept five tuning options with `--guided-backend triton`.
+The two runners accept six tuning options with `--guided-backend triton`.
 
 - `--guided-autotune` selects warp counts and pipeline stages at the existing
   128-token tile geometry. The per-prompt warmup runs the tuning trials. Set
@@ -638,6 +638,9 @@ The two runners accept five tuning options with `--guided-backend triton`.
   positions. It adds one small launch per layer to order the rows. BLASST
   decides per regrouped tile, so skips and outputs can differ from the default
   and need their own accuracy run. The PyTorch arm keeps the original grouping.
+- `--guided-compact-megakernel` applies the same regrouping in one prefill
+  launch per layer. Each program derives its own rows from the votes. Combine
+  it with `--guided-megakernel` for one launch per layer in both phases.
 
 For accuracy and skip verification, omit `--time-modelopt` and keep
 `--binary-mask-study --combined-only --guided-backend triton`. This evaluates

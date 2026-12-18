@@ -185,7 +185,8 @@ def _regrouped_reference(q, k, v, visual, dropped, log_lambda, scale):
 
 @pytest.mark.parametrize("mask_kind", ["none", "bool", "additive"])
 @pytest.mark.parametrize("exp2", [False, True])
-def test_compact_prefill_regroups_rows_without_moving_positions(mask_kind, exp2):
+@pytest.mark.parametrize("option", ["compact_prefill", "compact_megakernel"])
+def test_compact_prefill_regroups_rows_without_moving_positions(monkeypatch, mask_kind, exp2, option):
     triton = pytest.importorskip("triton")
     interpreter = triton.knobs.runtime.interpret
     if not interpreter and not torch.cuda.is_available():
@@ -194,6 +195,8 @@ def test_compact_prefill_regroups_rows_without_moving_positions(mask_kind, exp2)
 
     device, dtype = ("cpu", torch.float16) if interpreter else ("cuda", torch.bfloat16)
     rng = torch.Generator().manual_seed(3)
+    if option == "compact_megakernel":
+        monkeypatch.setattr(kernels, "_row_order", None)
     n, heads, dim, scale = 900, 4, 64, 64 ** -.5
     visual = torch.zeros(n, dtype=torch.bool)
     visual[20:500] = visual[530:860] = True
@@ -211,7 +214,7 @@ def test_compact_prefill_regroups_rows_without_moving_positions(mask_kind, exp2)
 
     def run(prefill_lambda, compact, replay=drops):
         policy = kernels.TritonGuidedAttention(visual, 2, 2, prefill_lambda, .3, audit=True, exp2=exp2,
-                                               prefill_replay=replay, compact_prefill=compact)
+                                               prefill_replay=replay, **{option: compact})
         for layer in range(2):
             out = policy(layer=layer, phase="prefill", query=q, key=k, value=v, attention_mask=mask, scaling=scale)
         return policy, out[0].float().cpu()
@@ -238,3 +241,26 @@ def test_compact_prefill_regroups_rows_without_moving_positions(mask_kind, exp2)
     bypassed = [policy.prefill_audit[1].sum() for policy in (original, compact)]
     causal = 8 * 9 // 2 * heads
     assert causal - bypassed[1] > bypassed[0]
+
+
+@pytest.mark.parametrize("n,drop_rate", [(90, .5), (128, 1.), (473, .93), (700, 0.), (1100, .93), (1100, 1.)])
+def test_compact_megakernel_matches_two_launch_compaction(n, drop_rate):
+    triton = pytest.importorskip("triton")
+    interpreter = triton.knobs.runtime.interpret
+    if not interpreter and not torch.cuda.is_available():
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+    import triton_guided as kernels
+
+    device, dtype = ("cpu", torch.float16) if interpreter else ("cuda", torch.bfloat16)
+    rng = torch.Generator().manual_seed(n)
+    visual = torch.zeros(n, dtype=torch.bool)
+    visual[15:n - 30] = True
+    drops = {0: [], 1: (visual & (torch.rand(n, generator=rng) < drop_rate)).nonzero().flatten().tolist()}
+    q, k, v = (torch.randn((1, h, n, 64), generator=rng).to(device, dtype) for h in (4, 2, 2))
+    results = []
+    for option in ("compact_prefill", "compact_megakernel"):
+        policy = kernels.TritonGuidedAttention(visual, 2, 2, .9, .3, audit=True, prefill_replay=drops, **{option: True})
+        for layer in range(2):
+            out = policy(layer=layer, phase="prefill", query=q, key=k, value=v, attention_mask=None, scaling=.125)
+        results.append((out, policy.links[1][:, :n], policy.seen[1][:, :n], policy.prefill_audit))
+    assert all(torch.equal(a, b) for a, b in zip(*results))
